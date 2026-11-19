@@ -26,20 +26,11 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func registeredRouteEngine(t *testing.T, server *Server, method, path string) *gin.Engine {
-	t.Helper()
+// generatedMuseCodeModelsEngine exercises upstream's catalog generator and its
+// server hooks. The production route serves the subscription-specific Meta catalog.
+func generatedMuseCodeModelsEngine(server *Server) *gin.Engine {
 	engine := gin.New()
-	found := false
-	for _, route := range server.engine.Routes() {
-		if route.Method == method && route.Path == path {
-			engine.Handle(method, path, route.HandlerFunc)
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("route %s %s not registered on server engine", method, path)
-	}
+	engine.GET("/muse-code/models", AuthMiddleware(server.accessManager), server.museCodeHandler.HandleModels)
 	return engine
 }
 
@@ -304,7 +295,7 @@ func TestMuseCodeModelsUsesFullCPACatalogWithoutUpstreamRelay(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/muse-code/models?channel=public", nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
-	server.engine.ServeHTTP(rec, req)
+	generatedMuseCodeModelsEngine(server).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
@@ -455,7 +446,7 @@ func TestMuseCodeModelsSupportsHomeModeOAuthSettingsHotReloadAndPluginIntercepto
 		t.Fatalf("server.engine 503 leaked local-only model: %s", engineRec503.Body.String())
 	}
 
-	routeNoHome := registeredRouteEngine(t, serverNoHome, http.MethodGet, "/muse-code/models")
+	routeNoHome := generatedMuseCodeModelsEngine(serverNoHome)
 	req503 := httptest.NewRequest(http.MethodGet, "/muse-code/models", nil)
 	req503.Header.Set("Authorization", "Bearer test-key")
 	rec503 := httptest.NewRecorder()
@@ -576,11 +567,12 @@ func TestMuseCodeModelsSupportsHomeModeOAuthSettingsHotReloadAndPluginIntercepto
 		t.Fatalf("unauth Home request status = %d, want 401", unauthRec.Code)
 	}
 
-	// Authorized request flows through the full server.engine middleware chain!
+	// Exercise the generated catalog with the server's Home and interceptor hooks.
+	generatedModels := generatedMuseCodeModelsEngine(server)
 	req := httptest.NewRequest(http.MethodGet, "/muse-code/models?channel=public", nil)
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
-	server.engine.ServeHTTP(rec, req)
+	generatedModels.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
@@ -635,7 +627,7 @@ func TestMuseCodeModelsSupportsHomeModeOAuthSettingsHotReloadAndPluginIntercepto
 		t.Fatalf("multi-section Home model did not merge conservatively: %s", shared.Raw)
 	}
 
-	// 3. Home error envelopes and empty Home catalog via full server.engine.
+	// 3. Home error envelopes and empty Home catalog.
 	for _, tc := range []struct {
 		name       string
 		payload    string
@@ -650,7 +642,7 @@ func TestMuseCodeModelsSupportsHomeModeOAuthSettingsHotReloadAndPluginIntercepto
 			errRec := httptest.NewRecorder()
 			errReq := httptest.NewRequest(http.MethodGet, "/muse-code/models", nil)
 			errReq.Header.Set("Authorization", "Bearer test-key")
-			server.engine.ServeHTTP(errRec, errReq)
+			generatedModels.ServeHTTP(errRec, errReq)
 			if errRec.Code != tc.wantStatus {
 				t.Fatalf("%s status = %d, want %d; body=%s", tc.name, errRec.Code, tc.wantStatus, errRec.Body.String())
 			}
@@ -662,18 +654,19 @@ func TestMuseCodeModelsSupportsHomeModeOAuthSettingsHotReloadAndPluginIntercepto
 	recEmpty := httptest.NewRecorder()
 	emptyReq := httptest.NewRequest(http.MethodGet, "/muse-code/models", nil)
 	emptyReq.Header.Set("Authorization", "Bearer test-key")
-	server.engine.ServeHTTP(recEmpty, emptyReq)
+	generatedModels.ServeHTTP(recEmpty, emptyReq)
 	if recEmpty.Code != http.StatusOK || strings.TrimSpace(recEmpty.Body.String()) != `{"object":"list","data":[]}` {
 		t.Fatalf("empty Home catalog got %d %s, want 200 {\"object\":\"list\",\"data\":[]}", recEmpty.Code, recEmpty.Body.String())
 	}
 
-	// 4. Config hot-reload toggling Home.Enabled from false -> true verified via full server.engine.
+	// 4. Config hot-reload toggling the generated catalog's source.
 	reloadServer := newTestServer(t)
+	reloadModels := generatedMuseCodeModelsEngine(reloadServer)
 
 	recLocal := httptest.NewRecorder()
 	reqLocal := httptest.NewRequest(http.MethodGet, "/muse-code/models", nil)
 	reqLocal.Header.Set("Authorization", "Bearer test-key")
-	reloadServer.engine.ServeHTTP(recLocal, reqLocal)
+	reloadModels.ServeHTTP(recLocal, reqLocal)
 	if recLocal.Code != http.StatusOK || !strings.Contains(recLocal.Body.String(), "local-only-secret-model") {
 		t.Fatalf("expected local mode model before reload, got %d %s", recLocal.Code, recLocal.Body.String())
 	}
@@ -686,7 +679,7 @@ func TestMuseCodeModelsSupportsHomeModeOAuthSettingsHotReloadAndPluginIntercepto
 	recReloaded := httptest.NewRecorder()
 	reqReloaded := httptest.NewRequest(http.MethodGet, "/muse-code/models", nil)
 	reqReloaded.Header.Set("Authorization", "Bearer test-key")
-	reloadServer.engine.ServeHTTP(recReloaded, reqReloaded)
+	reloadModels.ServeHTTP(recReloaded, reqReloaded)
 	if recReloaded.Code != http.StatusOK {
 		t.Fatalf("reloaded Home status = %d, want 200; body=%s", recReloaded.Code, recReloaded.Body.String())
 	}

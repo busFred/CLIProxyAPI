@@ -56,8 +56,6 @@ func (s *Server) setupRoutes() {
 	s.engine.HEAD("/healthz", healthzHandler)
 
 	s.engine.GET("/management.html", s.serveManagementControlPanel)
-	// Muse Code CLI fetches its model catalog from the API host root, not under /v1.
-	s.engine.GET("/muse-code/models", AuthMiddleware(s.accessManager), s.metaMuseCodeModels)
 	openaiHandlers := openai.NewOpenAIAPIHandler(s.handlers)
 	geminiHandlers := gemini.NewGeminiAPIHandler(s.handlers)
 	claudeCodeHandlers := claude.NewClaudeCodeAPIHandler(s.handlers)
@@ -141,7 +139,8 @@ func (s *Server) setupRoutes() {
 	museCode := s.engine.Group("/muse-code")
 	museCode.Use(AuthMiddleware(s.accessManager))
 	{
-		museCode.GET("/models", s.museCodeHandler.HandleModels)
+		// The catalog returned by Meta reflects the credential's subscription plan.
+		museCode.GET("/models", s.metaMuseCodeModels)
 		museCode.GET("/config", s.museCodeHandler.Handle)
 		museCode.POST("/search", s.museCodeHandler.Handle)
 		museCode.POST("/browser_open", s.museCodeHandler.Handle)
