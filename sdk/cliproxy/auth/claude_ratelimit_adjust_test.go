@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
@@ -27,8 +28,8 @@ func TestAdjustClaudeUnifiedHeaders(t *testing.T) {
 	hint := &claudeRateLimitHint{claim: claudeClaimFiveHour, resetAt: now.Add(2 * time.Hour)}
 
 	t.Run("cooldown earlier wins including claim", func(t *testing.T) {
-		got, ok := adjustClaudeUnifiedHeaders(unifiedRejected(now.Add(4*time.Hour), "seven_day"), hint)
-		if !ok {
+		got := adjustClaudeUnifiedHeaders(unifiedRejected(now.Add(4*time.Hour), "seven_day"), hint)
+		if got == nil {
 			t.Fatal("want adjustment")
 		}
 		assertUnifiedReset(t, got, hint.resetAt)
@@ -40,8 +41,8 @@ func TestAdjustClaudeUnifiedHeaders(t *testing.T) {
 		}
 	})
 	t.Run("upstream earlier is replaced by the hint", func(t *testing.T) {
-		got, ok := adjustClaudeUnifiedHeaders(unifiedRejected(now.Add(time.Hour), "seven_day"), hint)
-		if !ok {
+		got := adjustClaudeUnifiedHeaders(unifiedRejected(now.Add(time.Hour), "seven_day"), hint)
+		if got == nil {
 			t.Fatal("want adjustment")
 		}
 		assertUnifiedReset(t, got, hint.resetAt)
@@ -50,24 +51,25 @@ func TestAdjustClaudeUnifiedHeaders(t *testing.T) {
 		}
 	})
 	t.Run("identical reset and claim is unchanged", func(t *testing.T) {
-		if _, ok := adjustClaudeUnifiedHeaders(unifiedRejected(time.Unix(claudeResetUnix(hint.resetAt), 0), claudeClaimFiveHour), hint); ok {
-			t.Fatal("identical values need no adjustment")
+		upstream := unifiedRejected(time.Unix(claudeResetUnix(hint.resetAt), 0), claudeClaimFiveHour)
+		if got := adjustClaudeUnifiedHeaders(upstream, hint); !reflect.DeepEqual(got, upstream) {
+			t.Fatalf("matching upstream headers changed: %v, want %v", got, upstream)
 		}
 	})
 	t.Run("no hint", func(t *testing.T) {
-		if _, ok := adjustClaudeUnifiedHeaders(unifiedRejected(now.Add(4*time.Hour), "seven_day"), nil); ok {
+		if got := adjustClaudeUnifiedHeaders(unifiedRejected(now.Add(4*time.Hour), "seven_day"), nil); got != nil {
 			t.Fatal("nil hint must not adjust")
 		}
 	})
 	t.Run("no upstream reset or not rejected", func(t *testing.T) {
 		noReset := unifiedRejected(now.Add(4*time.Hour), "seven_day")
 		noReset.Del("Anthropic-Ratelimit-Unified-Reset")
-		if _, ok := adjustClaudeUnifiedHeaders(noReset, hint); ok {
+		if got := adjustClaudeUnifiedHeaders(noReset, hint); got != nil {
 			t.Fatal("missing reset must not adjust")
 		}
 		allowed := unifiedRejected(now.Add(4*time.Hour), "seven_day")
 		allowed.Set("Anthropic-Ratelimit-Unified-Status", "allowed")
-		if _, ok := adjustClaudeUnifiedHeaders(allowed, hint); ok {
+		if got := adjustClaudeUnifiedHeaders(allowed, hint); got != nil {
 			t.Fatal("non-rejected status must not adjust")
 		}
 	})
@@ -83,6 +85,38 @@ func (e claudeTestRateLimitErr) StatusCode() int                     { return ht
 func (e claudeTestRateLimitErr) IsCredentialScoped() bool            { return true }
 func (e claudeTestRateLimitErr) RetryAfter() *time.Duration          { return &e.retryAfter }
 func (e claudeTestRateLimitErr) ClaudeRateLimitHeaders() http.Header { return e.headers.Clone() }
+func (e claudeTestRateLimitErr) Headers() http.Header                { return e.headers.Clone() }
+
+func TestClaudeAdjustedHeadersOutrankPoolAndTrustedDeadlines(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	hint := &claudeRateLimitHint{claim: claudeClaimSevenDay, resetAt: now.Add(3 * time.Hour)}
+	upstreamHeaders := unifiedRejected(hint.resetAt, hint.claim)
+	upstreamHeaders.Set("X-Request-Id", "upstream")
+	upstream := claudeTestRateLimitErr{headers: upstreamHeaders, retryAfter: 6 * time.Hour}
+	trusted := &trustedRetryAfterError{cause: upstream, deadline: now.Add(6 * time.Hour)}
+	pool := &poolCooldownTerminalError{cause: trusted, deadline: now.Add(time.Hour)}
+	adjusted := &claudeCooldownAdjustedError{
+		cause: pool, headers: adjustClaudeUnifiedHeaders(upstreamHeaders, hint), resetAt: hint.resetAt,
+	}
+	for _, err := range []error{
+		markContinuityTerminatedError(adjusted),
+		&poolCooldownTerminalError{cause: adjusted, deadline: pool.deadline},
+	} {
+		var cooldown interface{ IsModelCooldown() bool }
+		if !errors.As(err, &cooldown) || !cooldown.IsModelCooldown() || statusCodeFromError(err) != http.StatusTooManyRequests {
+			t.Fatalf("error must retain model cooldown and 429 status: %T", err)
+		}
+		var carrier interface{ Headers() http.Header }
+		if !errors.As(err, &carrier) || carrier.Headers().Get("X-Request-Id") != "upstream" {
+			t.Fatalf("error must retain upstream response headers: %T", err)
+		}
+		assertUnifiedReset(t, ClaudeRateLimitResponseHeaders(err), hint.resetAt)
+		retryAfter, convErr := strconv.Atoi(SafeResponseHeaders(err).Get("Retry-After"))
+		if convErr != nil || retryAfter < 10795 || retryAfter > 10800 {
+			t.Fatalf("Retry-After = %q, want ~10800", SafeResponseHeaders(err).Get("Retry-After"))
+		}
+	}
+}
 
 // claudeLimitExecutor fails every attempt with a 429; the first attempted
 // credential resets in 2h and the second in 4h, so the last error carries the
@@ -175,6 +209,10 @@ func checkAdjustedClaudeError(t *testing.T, manager *Manager, model string, err 
 	var upstream claudeTestRateLimitErr
 	if !errors.As(err, &upstream) {
 		t.Fatalf("upstream error not reachable via errors.As: %T", err)
+	}
+	var pool *poolCooldownTerminalError
+	if !errors.As(err, &pool) || !pool.IsModelCooldown() {
+		t.Fatalf("pool cooldown not reachable via errors.As: %T", err)
 	}
 	now := time.Now()
 	headers := ClaudeRateLimitResponseHeaders(err)
@@ -440,8 +478,8 @@ func TestExhaustingRequestNeverReportsTimeBeforeAccountAvailability(t *testing.T
 	upstream := unifiedRejected(now.Add(time.Hour), "five_hour")
 
 	single := claudeRateLimitHintFor([]cooldownCandidate{{auth: a, next: now.Add(time.Hour)}}, model, time.Hour, now)
-	got, ok := adjustClaudeUnifiedHeaders(upstream, single)
-	if !ok {
+	got := adjustClaudeUnifiedHeaders(upstream, single)
+	if got == nil {
 		t.Fatal("want the later account availability to replace the early 5h reset")
 	}
 	assertWithin(t, "single account", resetFromHeaders(t, got), now.Add(72*time.Hour))
@@ -453,8 +491,8 @@ func TestExhaustingRequestNeverReportsTimeBeforeAccountAvailability(t *testing.T
 	both := claudeRateLimitHintFor([]cooldownCandidate{
 		{auth: a, next: now.Add(time.Hour)}, {auth: b, next: now.Add(4 * time.Hour)},
 	}, model, time.Hour, now)
-	got, ok = adjustClaudeUnifiedHeaders(upstream, both)
-	if !ok {
+	got = adjustClaudeUnifiedHeaders(upstream, both)
+	if got == nil {
 		t.Fatal("want adjustment")
 	}
 	assertWithin(t, "two accounts", resetFromHeaders(t, got), now.Add(4*time.Hour))

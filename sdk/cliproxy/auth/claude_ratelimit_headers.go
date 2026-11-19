@@ -149,7 +149,7 @@ func claudeResetUnix(t time.Time) int64 {
 // recovery across all accounts, so clients would wait longer than needed. The
 // wrapper keeps the upstream error reachable through Unwrap (status, body,
 // identity, usage-record status and cooldown side effects are untouched) and
-// overrides only the unified headers and Retry-After.
+// reports the Claude recovery as a model cooldown.
 type claudeCooldownAdjustedError struct {
 	cause   error
 	headers http.Header
@@ -168,6 +168,21 @@ func (e *claudeCooldownAdjustedError) Unwrap() error {
 		return nil
 	}
 	return e.cause
+}
+
+func (e *claudeCooldownAdjustedError) IsModelCooldown() bool {
+	return e != nil && !e.resetAt.IsZero()
+}
+
+func (e *claudeCooldownAdjustedError) RetryAfter() *time.Duration {
+	if e == nil || e.resetAt.IsZero() {
+		return nil
+	}
+	remaining := time.Until(e.resetAt)
+	if remaining <= 0 {
+		return nil
+	}
+	return &remaining
 }
 
 // ClaudeRateLimitHeaders returns the upstream unified headers with the reset
@@ -195,10 +210,10 @@ func (e *claudeCooldownAdjustedError) Headers() http.Header {
 // SafeResponseHeaders reports Retry-After as the time to the earliest
 // recovery, consistent with the adjusted unified reset.
 func (e *claudeCooldownAdjustedError) SafeResponseHeaders() http.Header {
-	if e == nil {
-		return nil
+	if remaining := e.RetryAfter(); remaining != nil {
+		return safeRetryAfterHeader(*remaining)
 	}
-	return safeRetryAfterHeader(time.Until(e.resetAt))
+	return nil
 }
 
 // adjustClaudeUnifiedHeaders replaces the upstream unified reset and claim with
@@ -206,28 +221,28 @@ func (e *claudeCooldownAdjustedError) SafeResponseHeaders() http.Header {
 // available, and the upstream account is one of its candidates, so it already
 // covers that account's other exhausted windows; the upstream header alone can
 // be earlier than that (5h resets soon while 7d is exhausted). The status stays
-// as is and every other header is preserved. ok is false when nothing needs to
-// change: no rejected status or reset upstream, no hint, or identical values.
-func adjustClaudeUnifiedHeaders(upstream http.Header, hint *claudeRateLimitHint) (http.Header, bool) {
+// as is and every other header is preserved. A nil result means the hint does
+// not apply. Matching headers still qualify the hint to govern Retry-After.
+func adjustClaudeUnifiedHeaders(upstream http.Header, hint *claudeRateLimitHint) http.Header {
 	if len(upstream) == 0 || hint == nil || hint.claim == "" || hint.resetAt.IsZero() {
-		return nil, false
+		return nil
 	}
 	if !strings.EqualFold(strings.TrimSpace(upstream.Get(claudeUnifiedStatusHeader)), claudeUnifiedStatusReject) {
-		return nil, false
+		return nil
 	}
 	upstreamReset, err := strconv.ParseInt(strings.TrimSpace(upstream.Get(claudeUnifiedResetHeader)), 10, 64)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	cooldownReset := claudeResetUnix(hint.resetAt)
 	if cooldownReset == upstreamReset &&
 		strings.EqualFold(strings.TrimSpace(upstream.Get(claudeUnifiedClaimHeader)), hint.claim) {
-		return nil, false
+		return upstream
 	}
 	adjusted := upstream.Clone()
 	adjusted.Set(claudeUnifiedResetHeader, strconv.FormatInt(cooldownReset, 10))
 	adjusted.Set(claudeUnifiedClaimHeader, hint.claim)
-	return adjusted, true
+	return adjusted
 }
 
 // withEarliestClaudeCooldownReset adjusts the final error of a request that
@@ -251,8 +266,8 @@ func (m *Manager) withEarliestClaudeCooldownReset(ctx context.Context, providers
 	}
 	now := time.Now()
 	hint := m.claudeCooldownHintForModel(ctx, providers, model, opts, now)
-	adjusted, ok := adjustClaudeUnifiedHeaders(upstream, hint)
-	if !ok {
+	adjusted := adjustClaudeUnifiedHeaders(upstream, hint)
+	if adjusted == nil {
 		return err
 	}
 	return &claudeCooldownAdjustedError{cause: err, headers: adjusted, resetAt: hint.resetAt}

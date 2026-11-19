@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 )
 
@@ -292,11 +292,14 @@ func SafeResponseHeaders(err error) http.Header {
 		}
 		return nil
 	}
-	// The earliest Claude recovery outranks the (later) per-account deadline a
-	// trusted annotation recorded for the last attempted upstream error.
+	// The Claude hint includes exhausted windows that can outlast pool cooldowns.
 	var adjusted *claudeCooldownAdjustedError
 	if errors.As(err, &adjusted) && adjusted != nil {
 		return adjusted.SafeResponseHeaders()
+	}
+	var poolCooldown *poolCooldownTerminalError
+	if errors.As(err, &poolCooldown) && poolCooldown != nil {
+		return poolCooldown.SafeResponseHeaders()
 	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil {
