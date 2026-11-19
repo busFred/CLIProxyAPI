@@ -1,13 +1,13 @@
 package claude
 
 import (
-	"encoding/json"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 )
 
