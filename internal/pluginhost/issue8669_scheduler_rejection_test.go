@@ -198,7 +198,9 @@ func TestSchedulerExplicitRejectionDefaultCodeAndCustomStatus(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "120" ||
+	// cpamc fork: Responses endpoints cap a Retry-After over 60 s to 60 unless the
+	// body is usage_limit_reached (Codex sleeps the whole value otherwise).
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "60" ||
 		ojson.Get(w.Body.String(), "error.code").String() != "quota_maintenance" ||
 		ojson.Get(w.Body.String(), "error.type").String() != "service_unavailable" {
 		t.Fatalf("HTTP: status=%d retry-after=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
@@ -230,7 +232,7 @@ func TestSchedulerExplicitRejectionDefaultCodeAndCustomStatus(t *testing.T) {
 	}
 	msg := string(frame)
 	if int(ojson.Get(msg, "status").Int()) != http.StatusServiceUnavailable ||
-		ojson.Get(msg, "headers.Retry-After").String() != "120" ||
+		ojson.Get(msg, "headers.Retry-After").String() != "60" ||
 		ojson.Get(msg, "error.code").String() != "quota_maintenance" ||
 		ojson.Get(msg, "error.type").String() != "service_unavailable" {
 		t.Fatalf("WS: msg=%s", msg)
@@ -348,8 +350,10 @@ func TestSchedulerExplicitRejectionInvalidBodyAndDefaultStatusOverRPC(t *testing
 				"reject_http_status":429,"reject_retry_after_seconds":3600,
 				"reject_reason":"Plan quota exhausted","reject_body":[]
 			}`),
-			wantStatus:     http.StatusTooManyRequests,
-			wantRetryAfter: "3600",
+			wantStatus: http.StatusTooManyRequests,
+			// cpamc fork: the generic rate_limit_error body is not usage_limit_reached,
+			// so the Responses endpoint caps the 3600 s Retry-After to 60.
+			wantRetryAfter: "60",
 			wantBodySubstr: "Plan quota exhausted",
 		},
 		{

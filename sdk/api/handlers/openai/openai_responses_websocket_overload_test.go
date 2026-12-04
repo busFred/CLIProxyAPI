@@ -170,8 +170,9 @@ func TestResponsesWebsocketOverloadDisconnectChannelExposesPayloadAndCloseFrame(
 	if got := ojson.GetBytesNoCopy(payload, "error.code").String(); got != "server_is_overloaded" {
 		t.Fatalf("payload error.code = %q, want server_is_overloaded; payload=%s", got, payload)
 	}
-	if got := extractRetryAfterHeader(payload); got != "347" {
-		t.Fatalf("payload Retry-After header = %q, want 347; payload=%s", got, payload)
+	// cpamc fork: Responses endpoints cap any Retry-After over 60 s to 60 (Codex sleeps the whole value).
+	if got := extractRetryAfterHeader(payload); got != "60" {
+		t.Fatalf("payload Retry-After header = %q, want 60; payload=%s", got, payload)
 	}
 
 	_, extra, errCloseFrame := conn.ReadMessage()
@@ -325,8 +326,9 @@ func TestResponsesWebsocketUpstream502OverloadExposesErrorRetryAfterAndCloseFram
 			}
 			retryAfterStr := extractRetryAfterHeader(errFrame)
 			retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
-			if errConv != nil || retryAfterSec < 340 || retryAfterSec > 347 {
-				t.Fatalf("errFrame Retry-After = %q, want ~347; frame=%s", retryAfterStr, errFrame)
+			// cpamc fork: Responses endpoints cap any Retry-After over 60 s to 60 (Codex sleeps the whole value).
+			if errConv != nil || retryAfterSec != 60 {
+				t.Fatalf("errFrame Retry-After = %q, want 60 (upstream ~347 capped); frame=%s", retryAfterStr, errFrame)
 			}
 
 			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -652,8 +654,9 @@ func TestBuildResponsesWebsocketErrorPayloadBodyHeadersOnlyPromoteRetryAfter(t *
 	if errBuild != nil {
 		t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
 	}
-	if got := extractRetryAfterHeader(payload); got != "347" {
-		t.Fatalf("Retry-After = %q, want 347; payload=%s", got, payload)
+	// cpamc fork: Responses endpoints cap any Retry-After over 60 s to 60 (Codex sleeps the whole value).
+	if got := extractRetryAfterHeader(payload); got != "60" {
+		t.Fatalf("Retry-After = %q, want 60; payload=%s", got, payload)
 	}
 	if got := ojson.GetBytesNoCopy(payload, "headers.retry-after-ms").String(); got != "347000" {
 		t.Fatalf("retry-after-ms = %q, want 347000; payload=%s", got, payload)
@@ -838,8 +841,9 @@ func TestResponsesWebsocketMidStreamOverloadConcurrentDisconnectDoesNotCloseEarl
 	if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
 		t.Fatalf("errFrame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
 	}
-	if got := extractRetryAfterHeader(errFrame); got != "347" {
-		t.Fatalf("errFrame Retry-After = %q, want 347; frame=%s", got, errFrame)
+	// cpamc fork: Responses endpoints cap any Retry-After over 60 s to 60 (Codex sleeps the whole value).
+	if got := extractRetryAfterHeader(errFrame); got != "60" {
+		t.Fatalf("errFrame Retry-After = %q, want 60; frame=%s", got, errFrame)
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

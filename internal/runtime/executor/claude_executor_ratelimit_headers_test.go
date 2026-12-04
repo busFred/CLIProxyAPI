@@ -227,6 +227,7 @@ func TestClaudeMessagesRoute_Ordinary429PassthroughRatelimitHeaders(t *testing.T
 		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Status", "rejected")
 		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Utilization", "1.0")
 		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Reset", "1776000000")
+		w.Header().Set("Anthropic-Ratelimit-Requests-Remaining", "0")
 		w.Header().Set("Retry-After", "120")
 		w.Header().Set("Set-Cookie", "session=secret")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -278,8 +279,16 @@ func TestClaudeMessagesRoute_Ordinary429PassthroughRatelimitHeaders(t *testing.T
 				}
 
 				if !passthrough {
-					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "" {
-						t.Fatalf("passthrough=false leaked Anthropic-Ratelimit-Unified-Status = %q", got)
+					// cpamc fork: the anthropic-ratelimit-unified-* headers reach
+					// Claude Code even with passthrough-headers off; nothing else does.
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-Status"); got != "rejected" {
+						t.Fatalf("passthrough=false Anthropic-Ratelimit-Unified-Status = %q, want rejected", got)
+					}
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Unified-5h-Reset"); got != "1776000000" {
+						t.Fatalf("passthrough=false Anthropic-Ratelimit-Unified-5h-Reset = %q, want 1776000000", got)
+					}
+					if got := recorder.Header().Get("Anthropic-Ratelimit-Requests-Remaining"); got != "" {
+						t.Fatalf("passthrough=false leaked non-unified Anthropic-Ratelimit-Requests-Remaining = %q", got)
 					}
 					return
 				}
