@@ -658,8 +658,9 @@ func TestBuildResponsesWebsocketErrorPayloadBodyHeadersOnlyPromoteRetryAfter(t *
 	if got := extractRetryAfterHeader(payload); got != "60" {
 		t.Fatalf("Retry-After = %q, want 60; payload=%s", got, payload)
 	}
-	if got := ojson.GetBytesNoCopy(payload, "headers.retry-after-ms").String(); got != "347000" {
-		t.Fatalf("retry-after-ms = %q, want 347000; payload=%s", got, payload)
+	// cpamc fork: retry-after-ms is capped with Retry-After so the two delays agree.
+	if got := ojson.GetBytesNoCopy(payload, "headers.retry-after-ms").String(); got != "60000" {
+		t.Fatalf("retry-after-ms = %q, want 60000; payload=%s", got, payload)
 	}
 	if ojson.GetBytesNoCopy(payload, "headers.set-cookie").Exists() || ojson.GetBytesNoCopy(payload, "headers.Set-Cookie").Exists() {
 		t.Fatalf("Set-Cookie header leaked from error body into websocket headers: %s", payload)

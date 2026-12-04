@@ -56,7 +56,8 @@ func adjustResponsesHTTPErrorResponse(msg *interfaces.ErrorMessage, body []byte,
 //     usage_limit_reached with resets_at plus x-codex-primary-* headers;
 //   - an upstream usage_limit_reached body with a future resets_at gets the
 //     x-codex-primary-* headers when they are missing;
-//   - any other Retry-After longer than the threshold is capped to it.
+//   - any other Retry-After (and Retry-After-Ms) longer than the threshold is
+//     capped to it.
 func applyResponsesErrorPolicy(err error, body []byte, headers responsesErrorHeaders) []byte {
 	if headers == nil {
 		return body
@@ -98,6 +99,12 @@ func applyResponsesErrorPolicy(err error, body []byte, headers responsesErrorHea
 
 	if retryAfter, ok := parseResponsesRetryAfter(headers.Get("Retry-After"), now); ok && retryAfter > responsesLongRetryThreshold {
 		headers.Set("Retry-After", strconv.FormatInt(int64(responsesLongRetryThreshold/time.Second), 10))
+	}
+	// Since v8.1 upstream also forwards retry-after-ms; cap it the same way so
+	// both delays agree for clients that prefer the millisecond form.
+	maxMillis := int64(responsesLongRetryThreshold / time.Millisecond)
+	if millis, errParse := strconv.ParseInt(strings.TrimSpace(headers.Get("Retry-After-Ms")), 10, 64); errParse == nil && millis > maxMillis {
+		headers.Set("Retry-After-Ms", strconv.FormatInt(maxMillis, 10))
 	}
 	return body
 }
