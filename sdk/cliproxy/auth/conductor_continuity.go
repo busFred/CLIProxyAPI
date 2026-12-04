@@ -411,7 +411,7 @@ func (m *Manager) isCodexAttemptFailure(err error, attempted map[string]struct{}
 }
 
 func isPreAdmissionContinuityError(err error) bool {
-	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) {
+	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) || IsExplicitSchedulerRejection(err) {
 		return false
 	}
 	if isSchedulerRejectError(err) {
@@ -737,7 +737,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 				continue
 			}
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allows(candidate, model) {
 			continue
 		}
 		if weightedSelection && authWeight(candidate) <= 0 {
@@ -970,7 +970,7 @@ func isQuotaCooldownBlock(auth *Auth, checkModel string, now time.Time) bool {
 		if checkModel != "" && len(auth.ModelStates) > 0 {
 			modelKey := canonicalModelLookupKey(checkModel)
 			for stateModel, state := range auth.ModelStates {
-				if state == nil || canonicalModelLookupKey(stateModel) != modelKey {
+				if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
 					continue
 				}
 				if state.nonQuotaCooldownUntil.After(now) {
@@ -1001,7 +1001,7 @@ func isQuotaCooldownBlock(auth *Auth, checkModel string, now time.Time) bool {
 		matched := false
 		hasQuota := false
 		for stateModel, state := range auth.ModelStates {
-			if state == nil || canonicalModelLookupKey(stateModel) != modelKey {
+			if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
 				continue
 			}
 			matched = true

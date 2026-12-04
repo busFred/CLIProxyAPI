@@ -304,7 +304,7 @@ func (m *Manager) claudeCooldownHintForModel(ctx context.Context, providers []st
 		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
 			continue
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allows(candidate, model) {
 			continue
 		}
 		providerKey := executorKeyFromAuth(candidate)

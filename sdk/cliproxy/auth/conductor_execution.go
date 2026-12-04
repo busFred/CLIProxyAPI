@@ -13,14 +13,18 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -163,6 +167,51 @@ func markUpstreamExecutionAttemptFromContext(ctx context.Context, err error) err
 	return markUpstreamExecutionAttemptWithProvider(err, upstreamAttemptProviderFromContext(ctx))
 }
 
+type attemptProviderError struct {
+	cause    error
+	provider string
+}
+
+func (e *attemptProviderError) Error() string {
+	if e == nil || e.cause == nil {
+		return ""
+	}
+	return e.cause.Error()
+}
+
+func (e *attemptProviderError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func markAttemptProvider(err error, provider string) error {
+	if err == nil {
+		return nil
+	}
+	provider = strings.TrimSpace(provider)
+	if provider == "" || attemptProviderFromError(err) != "" {
+		return err
+	}
+	return &attemptProviderError{cause: err, provider: provider}
+}
+
+func attemptProviderFromError(err error) string {
+	if provider := upstreamAttemptProviderFromError(err); provider != "" {
+		return provider
+	}
+	var marked *attemptProviderError
+	if errors.As(err, &marked) && marked != nil {
+		return strings.TrimSpace(marked.provider)
+	}
+	var cooldownErr *modelCooldownError
+	if errors.As(err, &cooldownErr) && cooldownErr != nil {
+		return strings.TrimSpace(cooldownErr.provider)
+	}
+	return ""
+}
+
 func upstreamAttemptProviderFromError(err error) string {
 	var marked *upstreamExecutionAttemptError
 	if errors.As(err, &marked) && marked != nil {
@@ -185,32 +234,83 @@ func unwrapUpstreamExecutionAttempt(err error) error {
 }
 
 func unwrapExecutionBoundaryError(err error) error {
+	unwrapped, _ := unwrapExecutionBoundaryErrorChanged(err)
+	return unwrapped
+}
+
+func unwrapExecutionBoundaryErrorChanged(err error) (error, bool) {
+	changed := false
 	for err != nil {
 		switch wrapped := err.(type) {
 		case requestStopError:
 			err = wrapped.error
+			changed = true
 		case schedulerRejectError:
 			err = wrapped.error
+			changed = true
 		case *roundEndedBySchedulerRejectError:
 			if wrapped == nil || wrapped.cause == nil {
-				return err
+				return err, changed
 			}
 			err = wrapped.cause
+			changed = true
 		case *upstreamExecutionAttemptError:
 			if wrapped == nil || wrapped.cause == nil {
-				return err
+				return err, changed
 			}
 			err = wrapped.cause
+			changed = true
+		case *attemptProviderError:
+			if wrapped == nil || wrapped.cause == nil {
+				return err, changed
+			}
+			err = wrapped.cause
+			changed = true
 		case *credentialTerminatedError:
 			if wrapped == nil || wrapped.terminal == nil {
-				return err
+				return err, changed
 			}
 			err = wrapped.terminal
+			changed = true
+		case requestScopedContinueError:
+			inner, innerChanged := unwrapExecutionBoundaryErrorChanged(wrapped.error)
+			if !innerChanged {
+				return err, changed
+			}
+			return requestScopedContinueError{error: inner}, true
+		case *streamHeaderError:
+			if wrapped == nil {
+				return nil, changed
+			}
+			inner, innerChanged := unwrapExecutionBoundaryErrorChanged(wrapped.cause)
+			if !innerChanged {
+				return err, changed
+			}
+			return newStreamHeaderError(inner, wrapped.headers), true
+		case *streamBootstrapError:
+			if wrapped == nil {
+				return nil, changed
+			}
+			inner, innerChanged := unwrapExecutionBoundaryErrorChanged(wrapped.cause)
+			if !innerChanged {
+				return err, changed
+			}
+			copied := *wrapped
+			copied.cause = inner
+			return &copied, true
 		default:
-			return err
+			return err, changed
 		}
 	}
-	return nil
+	return nil, changed
+}
+
+func unwrapStoppedStreamError(err error) error {
+	unwrapped := unwrapExecutionBoundaryError(err)
+	if bootstrap, ok := unwrapped.(*streamBootstrapError); ok && bootstrap != nil {
+		return newStreamHeaderError(bootstrap.cause, bootstrap.headers)
+	}
+	return unwrapped
 }
 
 func roundPickFailureError(lastErr, upstreamErr, errPick error) error {
@@ -263,7 +363,7 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 		return err
 	}
 	affinity, ok := m.Selector().(*SessionAffinitySelector)
-	if !ok || affinity == nil || !affinity.rebindOnNever {
+	if !ok || affinity == nil || !affinity.rebindNeverForModel(model) {
 		return err
 	}
 	if _, okBound := affinity.boundAuthForRequest(providers, model, opts); !okBound {
@@ -284,6 +384,38 @@ func (m *Manager) normalizeSessionAffinityNeverTerminalError(err error, provider
 	}
 }
 
+// A provider may bind opaque tool or response IDs to their originating
+// credential. Resolve that binding before the normal availability checks.
+func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) cliproxyexecutor.Options {
+	if pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return opts
+	}
+	homeMode := m.HomeEnabled()
+	if homeMode && slices.Contains(providers, "home") && !slices.Contains(providers, copilot.Provider) {
+		// Home resolves the provider at dispatch time, after continuation pinning.
+		providers = append(slices.Clone(providers), copilot.Provider)
+	}
+	for _, provider := range providers {
+		exec, _ := m.Executor(provider)
+		router, ok := exec.(interface {
+			ContinuationAuth(cliproxyexecutor.Request, cliproxyexecutor.Options) string
+		})
+		if !ok {
+			continue
+		}
+		lookupOpts := opts
+		if homeMode && provider == copilot.Provider {
+			setHomeCopilotCallerScope(ctx, &lookupOpts)
+		}
+		if owner := router.ContinuationAuth(req, lookupOpts); owner != "" {
+			opts.Metadata = cloneRequestMetadata(opts.Metadata)
+			opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = owner
+			return opts
+		}
+	}
+	return opts
+}
+
 // Execute performs a non-streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
@@ -300,13 +432,23 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx = withRequestRefusedAuths(ctx)
+	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
+	ctx = withAntigravityAttemptedModels(ctx)
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return cliproxyexecutor.Response{}, errThread
+	}
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	if errCont != nil {
+		return cliproxyexecutor.Response{}, errCont
 	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, false)
@@ -347,7 +489,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			continuitySession.priorAttemptSeen = true
 			return resp, nil
 		}
-		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
+		if isTerminalRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -438,11 +580,12 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			}
 		}
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
+		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
-				if isRequestTerminatedError(errCredits) || isRequestStopError(errCredits) {
+				if isTerminalRequestStopError(errCredits) {
 					return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errCredits)
 				}
 				errCredits = unwrapExecutionBoundaryError(errCredits)
@@ -477,16 +620,23 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
+	ctx = context.WithValue(ctx, countRequestContextKey{}, true)
 	req, opts = cliproxysession.Enrich(req, opts)
 	opts = withRequestCacheTTL(req, opts)
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx = withRequestRefusedAuths(ctx)
+	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
+	ctx = withAntigravityAttemptedModels(ctx)
 	normalized := m.normalizeProviders(providers)
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, true)
 		return resp, unwrapExecutionBoundaryError(errHome)
@@ -505,7 +655,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		if errExec == nil {
 			return resp, nil
 		}
-		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
+		if isTerminalRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
 		if isCredentialTerminatedError(errExec) {
@@ -565,6 +715,8 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	ctx = withRequestRefusedAuths(ctx)
+	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
+	ctx = withAntigravityAttemptedModels(ctx)
 	if m.HomeEnabled() {
 		if unlockSession := m.lockHomeWebsocketSession(ctx, opts); unlockSession != nil {
 			defer unlockSession()
@@ -574,9 +726,17 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	if slices.Contains(normalized, "antigravity") {
+		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+	}
+	opts = m.withContinuationAuth(ctx, normalized, req, opts)
 	opts, pinnedThread, errThread := withClaudeThreadAuth(ctx, normalized, req, opts)
 	if errThread != nil {
 		return nil, errThread
+	}
+	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
+	if errCont != nil {
+		return nil, errCont
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -625,18 +785,28 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			continuitySession.priorAttemptSeen = true
 			return result, nil
 		}
+		if isTerminalRequestStopError(errStream) {
+			// Keep stopped/terminated bootstrap failures as direct errors carrying
+			// upstream headers via streamHeaderError rather than streamErrorResult so
+			// outer bootstrap retries cannot replay an explicitly stopped request.
+			return nil, unwrapStoppedStreamError(errStream)
+		}
 		if !m.HomeEnabled() {
 			observeSelectionCooldownDeadline(&selectionCooldownDeadline, errStream, time.Now())
 		}
 		upstreamAttempted := hasUpstreamExecutionAttempt(errStream)
 		if upstreamAttempted {
-			preferredUpstreamErr = errStream
+			if isDirectStreamTerminalError(errStream) {
+				preferredUpstreamErr = errStream
+			} else {
+				syncPreferredUpstreamError(&preferredUpstreamErr, errStream)
+			}
 		}
 		if m.HomeEnabled() && retryRoundPending {
 			if wait, okWait := pendingHomeRetryRoundDelay(errStream, maxWait, &homeRetryLimit, pinnedAuthIDFromMetadata(opts.Metadata) == ""); okWait && m.homeRetryAllowed(attempt-1, homeRetryLimit) {
 				if retryRoundWaited {
 					errOut := unwrapExecutionBoundaryError(errStream)
-					if pinnedThread && !isRequestStopError(errStream) {
+					if pinnedThread {
 						errOut = claudeThreadReplayError(errOut)
 					}
 					return nil, errOut
@@ -655,9 +825,6 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		}
 		retryRoundPending = false
 		retryRoundWaited = false
-		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
-			return nil, unwrapExecutionBoundaryError(errStream)
-		}
 		if isCredentialTerminatedError(errStream) {
 			if preferredUpstreamErr == nil {
 				return nil, unwrapExecutionBoundaryError(errStream)
@@ -757,16 +924,17 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 				return nil, errCtx
 			}
 		}
-		if preferredUpstreamErr != nil && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
+		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr)) {
 			lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		}
+		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallback(m, lastErr, normalized) {
+		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
-				if isRequestTerminatedError(errCredits) || isRequestStopError(errCredits) ||
-					isTOSViolationError(errCredits) || isAntigravityValidationRequiredError(errCredits) {
-					return nil, unwrapExecutionBoundaryError(errCredits)
+				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
+					isTOSViolationErrorForProvider("antigravity", errCredits) || isAntigravityValidationRequiredError(errCredits) {
+					return nil, unwrapStoppedStreamError(errCredits)
 				}
 				errCredits = unwrapExecutionBoundaryError(errCredits)
 				if pinnedThread {
@@ -814,6 +982,8 @@ type requestToFormatResolver interface {
 	RequestToFormat(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) sdktranslator.Format
 }
 
+type countRequestContextKey struct{}
+
 type credentialTerminatedError struct {
 	terminal *cliproxyexecutor.RequestTerminatedError
 }
@@ -830,16 +1000,26 @@ func isCredentialTerminatedError(err error) bool {
 	return errors.As(err, &credErr) && credErr != nil
 }
 
+const antigravityRetryDelayCeiling = 240 * time.Second
+
+func isAntigravityRetryDelayCeilingExceeded(provider string, retryAfter *time.Duration) bool {
+	return canonicalSchedulingProvider(provider) == "antigravity" && retryAfter != nil && *retryAfter > antigravityRetryDelayCeiling
+}
+
 type requestRefusedAuthsContextKey struct{}
+type requestRetryRefusedAuthsContextKey struct{}
 
 func withRequestRefusedAuths(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, ok := ctx.Value(requestRefusedAuthsContextKey{}).(map[string]struct{}); ok {
-		return ctx
+	if _, ok := ctx.Value(requestRefusedAuthsContextKey{}).(map[string]struct{}); !ok {
+		ctx = context.WithValue(ctx, requestRefusedAuthsContextKey{}, make(map[string]struct{}))
 	}
-	return context.WithValue(ctx, requestRefusedAuthsContextKey{}, make(map[string]struct{}))
+	if _, ok := ctx.Value(requestRetryRefusedAuthsContextKey{}).(map[string]struct{}); !ok {
+		ctx = context.WithValue(ctx, requestRetryRefusedAuthsContextKey{}, make(map[string]struct{}))
+	}
+	return ctx
 }
 
 func requestRefusedAuthsFromContext(ctx context.Context) map[string]struct{} {
@@ -850,6 +1030,14 @@ func requestRefusedAuthsFromContext(ctx context.Context) map[string]struct{} {
 	return refused
 }
 
+func requestRetryRefusedAuthsFromContext(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	refused, _ := ctx.Value(requestRetryRefusedAuthsContextKey{}).(map[string]struct{})
+	return refused
+}
+
 func recordRequestRefusedAuth(ctx context.Context, authID string) {
 	if authID == "" {
 		return
@@ -857,6 +1045,155 @@ func recordRequestRefusedAuth(ctx context.Context, authID string) {
 	if refused := requestRefusedAuthsFromContext(ctx); refused != nil {
 		refused[authID] = struct{}{}
 	}
+}
+
+func recordRequestRetryRefusedAuth(ctx context.Context, authID string) {
+	if authID == "" {
+		return
+	}
+	if refused := requestRetryRefusedAuthsFromContext(ctx); refused != nil {
+		refused[authID] = struct{}{}
+	}
+}
+
+func isAuthRefusedForRequestRetry(ctx context.Context, authID string) bool {
+	if authID == "" {
+		return false
+	}
+	if refused := requestRefusedAuthsFromContext(ctx); refused != nil {
+		if _, ok := refused[authID]; ok {
+			return true
+		}
+	}
+	if retryRefused := requestRetryRefusedAuthsFromContext(ctx); retryRefused != nil {
+		if _, ok := retryRefused[authID]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type requestAttemptedAuthsContextKey struct{}
+
+type requestAuthIDSet struct {
+	mu  sync.Mutex
+	ids map[string]struct{}
+
+	creditsEligibleIDs     map[string]struct{}
+	provider               string
+	credential             *Auth
+	antigravityCredentials map[string]*Auth
+	boundRequestMaterial   bool
+	allowOrdinaryFailover  bool
+}
+
+func (s *requestAuthIDSet) add(authID string) {
+	if s == nil {
+		return
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.ids == nil {
+		s.ids = make(map[string]struct{})
+	}
+	s.ids[authID] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *requestAuthIDSet) soleID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ids) == 1 {
+		for id := range s.ids {
+			return id
+		}
+	}
+	return ""
+}
+
+func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowOrdinaryFailover
+}
+
+func (s *requestAuthIDSet) addCreditsEligible(authID string) {
+	if s == nil {
+		return
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.creditsEligibleIDs == nil {
+		s.creditsEligibleIDs = make(map[string]struct{})
+	}
+	s.creditsEligibleIDs[authID] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *requestAuthIDSet) hasCreditsEligible(authID string) bool {
+	if s == nil {
+		return false
+	}
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.creditsEligibleIDs[authID]
+	return ok
+}
+
+func (s *requestAuthIDSet) hasOtherThan(authID string) bool {
+	if s == nil {
+		return false
+	}
+	authID = strings.TrimSpace(authID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range s.ids {
+		if id != "" && id != authID {
+			return true
+		}
+	}
+	return false
+}
+
+func withRequestAttemptedAuths(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(requestAttemptedAuthsContextKey{}).(*requestAuthIDSet); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, requestAttemptedAuthsContextKey{}, &requestAuthIDSet{
+		ids: make(map[string]struct{}),
+	})
+}
+
+func requestAttemptedAuthsFromContext(ctx context.Context) *requestAuthIDSet {
+	if ctx == nil {
+		return nil
+	}
+	set, _ := ctx.Value(requestAttemptedAuthsContextKey{}).(*requestAuthIDSet)
+	return set
+}
+
+func recordRequestAttemptedAuth(ctx context.Context, authID string) {
+	requestAttemptedAuthsFromContext(ctx).add(authID)
+}
+
+func recordRequestCreditsEligibleAuth(ctx context.Context, authID string) {
+	requestAttemptedAuthsFromContext(ctx).addCreditsEligible(authID)
 }
 
 func isCredentialTerminateScope(scope string) bool {
@@ -878,9 +1215,83 @@ func isRequestTerminatedError(err error) bool {
 	return (errors.As(err, &terminated) && terminated != nil) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err)
 }
 
-func applyRequestAfterAuthInterceptor(ctx context.Context, executor ProviderExecutor, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+// requestRouteError translates account-scoped route failures into the normal
+// credential failure pipeline, without treating request validation as failover.
+type requestRouteError struct{ error }
+
+func (e *requestRouteError) Unwrap() error          { return e.error }
+func (*requestRouteError) IsCredentialScoped() bool { return true }
+
+// verifyAntigravityRequestCredential checks continuity before route planning or preparation.
+func verifyAntigravityRequestCredential(ctx context.Context, provider string, auth *Auth, commit bool) error {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil || auth == nil {
+		return nil
+	}
+	provider = canonicalSchedulingProvider(provider)
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if previous := attempts.credential; previous != nil && (provider == "antigravity" || attempts.provider == "antigravity") &&
+		(attempts.provider != provider || previous.ID != auth.ID) && !attempts.allowOrdinaryFailover {
+		return antigravityCredentialReplayError()
+	}
+	if provider == "antigravity" {
+		if previous := attempts.antigravityCredentials[auth.ID]; previous != nil && !sameAntigravityRequestCredential(previous, auth, attempts.allowOrdinaryFailover) {
+			return antigravityCredentialReplayError()
+		}
+	}
+	if commit {
+		attempts.provider, attempts.credential = provider, auth.Clone()
+		if provider == "antigravity" {
+			if attempts.antigravityCredentials == nil {
+				attempts.antigravityCredentials = make(map[string]*Auth)
+			}
+			attempts.antigravityCredentials[auth.ID] = attempts.credential
+		}
+	}
+	return nil
+}
+
+func verifyPreparedAntigravityCredential(ctx context.Context, provider string, selected, prepared *Auth) error {
+	if selected == nil || prepared == nil {
+		return nil
+	}
+	if canonicalSchedulingProvider(provider) == "antigravity" &&
+		((prepared.Provider != "" && canonicalSchedulingProvider(prepared.Provider) != "antigravity") ||
+			!sameAntigravityRequestCredential(selected, prepared, true)) {
+		return antigravityCredentialReplayError()
+	}
+	return verifyAntigravityRequestCredential(ctx, provider, prepared, false)
+}
+
+// prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
+func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	if errOwnership := verifyAntigravityRequestCredential(ctx, provider, auth, false); errOwnership != nil {
+		return req, opts, errOwnership
+	}
+	if _, fromHome := opts.ExecutionLifecycle.(*HomeDispatchSelection); fromHome && provider == copilot.Provider {
+		setHomeCopilotCallerScope(ctx, &opts)
+	}
+	if planner, ok := executor.(interface {
+		PlanRequestRoute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options, bool) (cliproxyexecutor.Options, error)
+	}); ok {
+		countOnly := ctx != nil && ctx.Value(countRequestContextKey{}) == true
+		var err error
+		opts, err = planner.PlanRequestRoute(ctx, auth, req, opts, countOnly)
+		if err != nil {
+			var upstream copilot.HTTPError
+			if errors.As(err, &upstream) && copilot.IsCredentialStatus(upstream.StatusCode()) {
+				err = markUpstreamExecutionAttemptWithProvider(&requestRouteError{err}, provider)
+			}
+			return req, opts, err
+		}
+	} else if planner, ok := executor.(interface {
+		PlanRequestRoute(*Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) cliproxyexecutor.Options
+	}); ok {
+		opts = planner.PlanRequestRoute(auth, req, opts)
+	}
 	if opts.RequestAfterAuthInterceptor == nil {
-		return req, opts, nil
+		return req, opts, verifyAntigravityRequestCredential(ctx, provider, auth, true)
 	}
 	toFormat := requestToFormat(provider, executor, req, opts)
 	resp := opts.RequestAfterAuthInterceptor(ctx, cliproxyexecutor.RequestAfterAuthInterceptRequest{
@@ -891,8 +1302,9 @@ func applyRequestAfterAuthInterceptor(ctx context.Context, executor ProviderExec
 		Stream:         opts.Stream,
 		Headers:        cloneRequestHeaders(opts.Headers),
 		Body:           req.Payload,
-		Metadata:       opts.Metadata,
+		Metadata:       maps.Clone(opts.Metadata),
 	})
+	prevHeaders := opts.Headers
 	opts.Headers = mergeRequestHeaders(opts.Headers, resp.Headers, resp.ClearHeaders)
 	if len(resp.Body) > 0 {
 		req.Payload = resp.Body
@@ -952,15 +1364,20 @@ func applyRequestAfterAuthInterceptor(ctx context.Context, executor ProviderExec
 			delete(opts.Metadata, cliproxyexecutor.LCPAffinitySessionIDMetadataKey)
 		}
 	} else if len(resp.Headers) > 0 {
-		if info, ok := cliproxysession.ExtractSessionInfo(opts.Headers, nil, opts.Metadata); ok && info.SessionID != "" {
-			ensureWritableMetadata(true, 2)
-			opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = cliproxysession.BoundSessionIdentity(info.SessionID)
-			if info.ParentSessionID != "" && info.ParentSessionID != info.SessionID {
-				opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = cliproxysession.BoundSessionIdentity(info.ParentSessionID)
+		prevInfo, prevOK := cliproxysession.ExtractSessionInfo(prevHeaders, nil, nil)
+		if info, ok := cliproxysession.ExtractSessionInfo(opts.Headers, nil, nil); ok && info.SessionID != "" {
+			if !prevOK || prevInfo.SessionID != info.SessionID || prevInfo.ParentSessionID != info.ParentSessionID {
+				ensureWritableMetadata(true, 2)
+				opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey] = cliproxysession.BoundSessionIdentity(info.SessionID)
+				if info.ParentSessionID != "" && info.ParentSessionID != info.SessionID {
+					opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = cliproxysession.BoundSessionIdentity(info.ParentSessionID)
+				} else {
+					delete(opts.Metadata, cliproxyexecutor.ParentSessionIDMetadataKey)
+				}
 			}
 		}
 	}
-	return req, opts, nil
+	return req, opts, verifyAntigravityRequestCredential(ctx, provider, auth, true)
 }
 
 func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) sdktranslator.Format {
@@ -972,7 +1389,7 @@ func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexe
 		}
 	}
 	source := opts.SourceFormat.String()
-	if source == "openai-image" || source == "openai-video" || source == "openai-speech" {
+	if source == "openai-image" || source == "openai-video" || source == "openai-speech" || opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
 		return opts.SourceFormat
 	}
 	if opts.Alt == "responses/compact" && !opts.Stream {
@@ -1020,20 +1437,27 @@ func mergeRequestHeaders(current, updates http.Header, clear []string) http.Head
 		out = make(http.Header)
 	}
 	for _, key := range clear {
-		out.Del(key)
-		for existingKey := range out {
-			if strings.EqualFold(existingKey, key) {
-				delete(out, existingKey)
-			}
-		}
+		deleteRequestHeaderFold(out, key)
 	}
 	for key, values := range updates {
-		out.Del(key)
+		deleteRequestHeaderFold(out, key)
 		for _, value := range values {
 			out.Add(key, value)
 		}
 	}
 	return out
+}
+
+func deleteRequestHeaderFold(headers http.Header, key string) {
+	if len(headers) == 0 {
+		return
+	}
+	headers.Del(key)
+	for existingKey := range headers {
+		if strings.EqualFold(existingKey, key) {
+			delete(headers, existingKey)
+		}
+	}
 }
 
 func executorForAuth(executor ProviderExecutor, auth *Auth) ProviderExecutor {
@@ -1061,13 +1485,53 @@ func syncPreferredUpstreamError(upstreamErr *error, errExec error) {
 	// error value.
 	var bootstrap *streamBootstrapError
 	if errors.As(*upstreamErr, &bootstrap) && bootstrap != nil {
-		if hint := trustedRetryAfterHint(errExec); hint != nil && *hint > 0 &&
-			upstreamErrorMatchesBootstrap(errExec, bootstrap) {
-			bootstrap.cause = withTrustedRetryAfter(bootstrap.cause, hint)
+		if upstreamErrorMatchesBootstrap(errExec, bootstrap) {
+			if hint := trustedRetryAfterHint(errExec); hint != nil && *hint > 0 {
+				bootstrap.cause = withTrustedRetryAfter(bootstrap.cause, hint)
+			}
+			if IsRequestScopedContinueError(errExec) {
+				bootstrap.cause = wrapRequestScopedContinueError(bootstrap.cause)
+			}
+			return
+		}
+		// A synthetic empty_stream wrapper must not mask a later real upstream
+		// failure, and a headerless bootstrap wrapper can advance to a later
+		// real bootstrap failure while still staying preferred over headerless
+		// stream-start errors or empty_stream.
+		if isEmptyStreamError(bootstrap.cause) && !isEmptyStreamError(errExec) {
+			*upstreamErr = errExec
+			return
+		}
+		var execBootstrap *streamBootstrapError
+		if len(bootstrap.headers) == 0 && errors.As(errExec, &execBootstrap) && execBootstrap != nil && !isEmptyStreamError(execBootstrap.cause) {
+			*upstreamErr = errExec
 		}
 		return
 	}
 	*upstreamErr = errExec
+}
+
+func isEmptyStreamError(err error) bool {
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == "empty_stream"
+}
+
+func isDirectStreamTerminalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var bootstrap *streamBootstrapError
+	if errors.As(err, &bootstrap) && bootstrap != nil {
+		return false
+	}
+	var headerErr *streamHeaderError
+	if errors.As(err, &headerErr) && headerErr != nil {
+		return true
+	}
+	if isTerminalRequestStopError(err) || isTOSViolationError(err) {
+		return true
+	}
+	return !IsRequestScopedContinueError(err) && isRequestInvalidError(err)
 }
 
 // upstreamErrorMatchesBootstrap reports whether err belongs to the same
@@ -1111,11 +1575,26 @@ func unwrapBootstrapSyncError(err error) error {
 			err = wrapped.cause
 		case *streamBootstrapError:
 			err = wrapped.cause
+		case requestScopedContinueError:
+			err = wrapped.error
 		default:
 			return err
 		}
 	}
 	return nil
+}
+
+func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+		return auth, executor, provider, errPick
+	}
+	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
+		return auth, executor, provider, errPick
+	}
+	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, tried)
+	m.EnsureLazyAntigravityCatalog(discoveryCtx, routeModel)
+	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
@@ -1125,10 +1604,15 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	routeModel := authSelectionModelFromOptions(opts, req.Model)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
 	opts = ensureRequestedModelMetadata(opts, routeModel)
+	clearSchedulerSelectionID(opts.Metadata)
+	baseMetadata := opts.Metadata
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
 	for authID := range requestRefusedAuthsFromContext(ctx) {
+		tried[authID] = struct{}{}
+	}
+	for authID := range requestRetryRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 	}
 	if !homeMode {
@@ -1137,6 +1621,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 	}
 	attempted := make(map[string]struct{})
+	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
 	for {
@@ -1146,14 +1631,31 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
-		opts.Metadata = cloneRequestMetadata(opts.Metadata)
+		opts.Metadata = cloneRequestMetadata(baseMetadata)
+		keepalivePayload := opts.OriginalRequest
+		if len(keepalivePayload) == 0 {
+			keepalivePayload = req.Payload
+		}
+		isAntigravityKeepalive := cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload) && mayRouteAntigravityKeepalive(providers)
+		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive)
+		setCountTokensOperationMetadata(&opts, false)
+		if !homeMode && lastAttemptedAuthID != "" {
+			// Preserve the mid-round selected_auth_id signal for scheduler plugins (#7434)
+			// as a one-shot signal after an executed failure without carrying over
+			// affinity/LCP, selection_id, or index keys from prior attempts.
+			opts.Metadata[cliproxyexecutor.SelectedAuthMetadataKey] = lastAttemptedAuthID
+			lastAttemptedAuthID = ""
+		}
 		pickOpts := opts
+		if len(pickOpts.OriginalRequest) == 0 && isAntigravityKeepalive {
+			pickOpts.OriginalRequest = req.Payload
+		}
 		if homeMode {
 			pickOpts = withHomeRetryRound(pickOpts, retryRound)
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -1164,14 +1666,17 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			return cliproxyexecutor.Response{}, errPick
 		}
 
+		keepaliveForProvider := isAntigravityKeepalive && canonicalSchedulingProvider(provider) == "antigravity"
+		setAntigravityKeepaliveMetadata(&opts, keepaliveForProvider)
+		if homeMode {
+			setAntigravityKeepaliveMetadata(&pickOpts, keepaliveForProvider)
+		}
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, provider, routeModel)
 		tried[auth.ID] = struct{}{}
 		execCtx := ctx
-		if rt := m.roundTripperFor(auth); rt != nil {
-			execCtx = context.WithValue(execCtx, roundTripperContextKey{}, rt)
-			execCtx = context.WithValue(execCtx, "cliproxy.roundtripper", rt)
-		}
+		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
 		execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -1180,14 +1685,25 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		if len(models) == 0 {
 			continue
 		}
+		if isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID) {
+			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
+		}
 		attempted[auth.ID] = struct{}{}
+		recordRequestAttemptedAuth(ctx, auth.ID)
+		if authID := strings.TrimSpace(auth.ID); authID != "" {
+			lastAttemptedAuthID = authID
+		}
 		publishSelectedAuthMetadata(opts.Metadata, auth)
+		if homeMode {
+			syncPublishedSelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
+		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
-			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
-			if hasUpstreamExecutionAttempt(errPrepare) {
-				upstreamErr = errPrepare
+			if preparedAuth != nil {
+				auth = preparedAuth
 			}
+			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
+			errPrepare = markAttemptProvider(errPrepare, provider)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				return cliproxyexecutor.Response{}, errCtx
 			}
@@ -1206,14 +1722,20 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				result.CredentialScope = true
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
-			applyRequestScopedActionToResult(action, okAction, &result)
+			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.MarkResult(execCtx, result)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
+			if isRequestStopError(errPrepare) {
+				return cliproxyexecutor.Response{}, errPrepare
+			}
+			if isAntigravityTerminalPolicyStopError(provider, errPrepare) {
+				return cliproxyexecutor.Response{}, wrapRequestStopError(errPrepare)
+			}
 			if isRequestScopedStop(action, okAction) {
 				return cliproxyexecutor.Response{}, wrapRequestStopError(errPrepare)
 			}
-			if !okAction && isRequestInvalidError(errPrepare) {
+			if isTerminalRequestStopErrorForProvider(provider, errPrepare) || (!okAction && !isCredentialScopedError(errPrepare) && isRequestInvalidError(errPrepare)) {
 				return cliproxyexecutor.Response{}, errPrepare
 			}
 			lastErr = keepPreferredCandidateError(lastErr, errPrepare)
@@ -1255,8 +1777,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 			var errIntercept error
-			execReq, execOpts, errIntercept = applyRequestAfterAuthInterceptor(execCtx, executor, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-			if errIntercept != nil {
+			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
+			var routeErr *requestRouteError
+			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
 					authErr = errIntercept
@@ -1265,36 +1788,59 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				return cliproxyexecutor.Response{}, errIntercept
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
-			execCtx = withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider)
+			var activeAuth atomic.Pointer[Auth]
+			activeAuth.Store(auth)
+			syncActiveAuth := func() {
+				if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != auth {
+					auth = currentAuth
+				}
+			}
+			refreshExecCtx := func(base context.Context) context.Context {
+				return m.withExecutionAuthRefresh(base, executionAuthRefreshOptions{
+					onAuthUpdated: func(updated *Auth) {
+						if updated != nil {
+							activeAuth.Store(updated.Clone())
+						}
+					},
+				})
+			}
+			execCtx = refreshExecCtx(withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider))
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
-			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
+			var preRefreshExecErr error
+			var resp cliproxyexecutor.Response
+			errExec := errIntercept
+			if errExec == nil {
+				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+			}
+			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
+			errExec = markAttemptProvider(errExec, provider)
 			durationExec := time.Since(startExec)
 			if errExec != nil {
-				if hasUpstreamExecutionAttempt(errExec) {
-					upstreamErr = errExec
-				}
 				if errCtx := execCtx.Err(); errCtx != nil {
 					m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, errExec, false, executionSeq)
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
+					return cliproxyexecutor.Response{}, errRefresh
+				} else if okRefresh {
+					preRefreshExecErr = errExec
 					auth = refreshed
+					activeAuth.Store(auth)
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					didRefreshOnUnauthorized = true
-					execCtx = withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider)
+					execCtx = refreshExecCtx(withUpstreamAttemptProvider(m.newUpstreamAttemptContext(execCtx), provider))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
+					errExec = markAttemptProvider(errExec, provider)
 					durationRetry := time.Since(startRetry)
 					if errExec != nil {
-						if hasUpstreamExecutionAttempt(errExec) {
-							upstreamErr = errExec
-						}
 						warnLogUpstreamFailure(execCtx, entry, provider, upstreamModel, auth, durationRetry, errExec)
 						if errCtx := execCtx.Err(); errCtx != nil {
 							m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, errExec, false, executionSeq)
@@ -1310,6 +1856,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
 					result.RetryAfter = ra
@@ -1317,30 +1864,51 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isCredentialScopedError(errExec) {
 					result.CredentialScope = true
 				}
+				if statusCodeFromError(errExec) == http.StatusPaymentRequired && auth != nil {
+					recordRequestRefusedAuth(ctx, auth.ID)
+				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
+					recordRequestRetryRefusedAuth(ctx, auth.ID)
+				}
+				if auth != nil && isAntigravityProvider(provider) && isAntigravityCreditsEligibleAttemptError(errExec) {
+					recordRequestCreditsEligibleAuth(ctx, auth.ID)
+				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
-				applyRequestScopedActionToResult(action, okAction, &result)
+				applyRequestScopedActionToResult(errExec, action, okAction, &result)
+				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+					errExec = wrapRequestScopedContinueError(errExec)
+				}
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
 					m.MarkResult(execCtx, result)
 					errExec = annotateTrustedRetryAfterByHint(errExec)
+				}
+				if hasUpstreamExecutionAttempt(errExec) {
 					syncPreferredUpstreamError(&upstreamErr, errExec)
+				} else if preRefreshExecErr != nil {
+					syncPreferredUpstreamError(&upstreamErr, preRefreshExecErr)
+				}
+				if isRequestStopError(errExec) {
+					return cliproxyexecutor.Response{}, errExec
+				}
+				if isAntigravityTerminalPolicyStopError(provider, errExec) {
+					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {
 						return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 					}
 					authErr = errExec
-					if result.CredentialScope {
+					if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 						break
 					}
 					continue
 				}
-				if isResponsesCompactRequestFaultError(execOpts, errExec) || isRequestInvalidError(errExec) {
+				if isTerminalRequestStopErrorForProvider(provider, errExec) || isResponsesCompactRequestFaultError(execOpts, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
-				if result.CredentialScope {
+				if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					break
 				}
 				continue
@@ -1369,7 +1937,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				continue
 			}
-			if isResponsesCompactRequestFaultError(opts, authErr) || isRequestInvalidError(authErr) {
+			if isTerminalRequestStopErrorForProvider(provider, authErr) || isResponsesCompactRequestFaultError(opts, authErr) || (!isCredentialScopedError(authErr) && isRequestInvalidError(authErr)) {
 				return cliproxyexecutor.Response{}, authErr
 			}
 			lastErr = keepPreferredCandidateError(lastErr, authErr)
@@ -1388,10 +1956,15 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	routeModel := authSelectionModelFromOptions(opts, req.Model)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
 	opts = ensureRequestedModelMetadata(opts, routeModel)
+	clearSchedulerSelectionID(opts.Metadata)
+	baseMetadata := opts.Metadata
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
 	for authID := range requestRefusedAuthsFromContext(ctx) {
+		tried[authID] = struct{}{}
+	}
+	for authID := range requestRetryRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 	}
 	if !homeMode {
@@ -1400,6 +1973,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 	}
 	attempted := make(map[string]struct{})
+	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
 	for {
@@ -1409,14 +1983,26 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			return cliproxyexecutor.Response{}, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
-		opts.Metadata = cloneRequestMetadata(opts.Metadata)
+		opts.Metadata = cloneRequestMetadata(baseMetadata)
+		setAntigravityKeepaliveMetadata(&opts, false)
+		setCountTokensOperationMetadata(&opts, true)
+		if !homeMode && lastAttemptedAuthID != "" {
+			// Preserve the mid-round selected_auth_id signal for scheduler plugins (#7434)
+			// as a one-shot signal after an executed failure without carrying over
+			// affinity/LCP, selection_id, or index keys from prior attempts.
+			opts.Metadata[cliproxyexecutor.SelectedAuthMetadataKey] = lastAttemptedAuthID
+			lastAttemptedAuthID = ""
+		}
 		pickOpts := opts
+		if len(pickOpts.OriginalRequest) == 0 && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(req.Payload) {
+			pickOpts.OriginalRequest = req.Payload
+		}
 		if homeMode {
 			pickOpts = withHomeRetryRound(pickOpts, retryRound)
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
 		}
-		auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
@@ -1431,10 +2017,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		debugLogAuthSelection(entry, auth, provider, routeModel)
 		tried[auth.ID] = struct{}{}
 		execCtx := ctx
-		if rt := m.roundTripperFor(auth); rt != nil {
-			execCtx = context.WithValue(execCtx, roundTripperContextKey{}, rt)
-			execCtx = context.WithValue(execCtx, "cliproxy.roundtripper", rt)
-		}
+		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = m.withAntigravityModelState(execCtx, auth)
 		execCtx = contextWithRequestedModelAlias(execCtx, pickOpts, routeModel)
 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
 		execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -1443,14 +2027,24 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		if len(models) == 0 {
 			continue
 		}
+		if isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID) {
+			opts.Metadata = setCrossAccountFailoverMetadata(opts.Metadata)
+		}
 		attempted[auth.ID] = struct{}{}
+		recordRequestAttemptedAuth(ctx, auth.ID)
+		if authID := strings.TrimSpace(auth.ID); authID != "" {
+			lastAttemptedAuthID = authID
+		}
 		publishSelectedAuthMetadata(opts.Metadata, auth)
+		if homeMode {
+			syncPublishedSelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
+		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
-			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
-			if hasUpstreamExecutionAttempt(errPrepare) {
-				upstreamErr = errPrepare
+			if preparedAuth != nil {
+				auth = preparedAuth
 			}
+			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				return cliproxyexecutor.Response{}, errCtx
 			}
@@ -1469,14 +2063,20 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				result.CredentialScope = true
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
-			applyRequestScopedActionToResult(action, okAction, &result)
+			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			m.MarkResult(execCtx, result)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
+			if isRequestStopError(errPrepare) {
+				return cliproxyexecutor.Response{}, errPrepare
+			}
+			if isAntigravityTerminalPolicyStopError(provider, errPrepare) {
+				return cliproxyexecutor.Response{}, wrapRequestStopError(errPrepare)
+			}
 			if isRequestScopedStop(action, okAction) {
 				return cliproxyexecutor.Response{}, wrapRequestStopError(errPrepare)
 			}
-			if !okAction && isRequestInvalidError(errPrepare) {
+			if isTerminalRequestStopErrorForProvider(provider, errPrepare) || (!okAction && !isCredentialScopedError(errPrepare) && isRequestInvalidError(errPrepare)) {
 				return cliproxyexecutor.Response{}, errPrepare
 			}
 			lastErr = keepPreferredCandidateError(lastErr, errPrepare)
@@ -1518,8 +2118,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			execOpts.Metadata = ensureCanonicalSessionMetadata(execOpts.Metadata, execOpts.Headers, payload)
 			var errIntercept error
-			execReq, execOpts, errIntercept = applyRequestAfterAuthInterceptor(execCtx, executor, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
-			if errIntercept != nil {
+			execReq, execOpts, errIntercept = prepareRequestAfterAuth(execCtx, executor, auth, provider, execReq, execOpts, requestedModelAliasFromOptions(execOpts, routeModel))
+			var routeErr *requestRouteError
+			if errIntercept != nil && !errors.As(errIntercept, &routeErr) {
 				if isCredentialTerminatedError(errIntercept) {
 					recordRequestRefusedAuth(ctx, auth.ID)
 					authErr = errIntercept
@@ -1528,36 +2129,57 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				return cliproxyexecutor.Response{}, errIntercept
 			}
 			execReq = attachResolvedExecutionModelInfo(routing, execReq, auth, routeModel, upstreamModel, restoreExecutionModel)
-			execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+			var activeAuth atomic.Pointer[Auth]
+			activeAuth.Store(auth)
+			syncActiveAuth := func() {
+				if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != auth {
+					auth = currentAuth
+				}
+			}
+			refreshExecCtx := func(base context.Context) context.Context {
+				return m.withExecutionAuthRefresh(base, executionAuthRefreshOptions{
+					onAuthUpdated: func(updated *Auth) {
+						if updated != nil {
+							activeAuth.Store(updated.Clone())
+						}
+					},
+				})
+			}
+			execCtx = refreshExecCtx(syncMetadataSessionToContext(execCtx, execOpts.Metadata))
 			executionSeq := m.nextExecutionSeq()
 			startExec := time.Now()
-			resp, errExec := executor.CountTokens(execCtx, auth, execReq, execOpts)
+			var preRefreshExecErr error
+			var resp cliproxyexecutor.Response
+			errExec := errIntercept
+			if errExec == nil {
+				resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+			}
+			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 			durationExec := time.Since(startExec)
 			if errExec != nil {
-				if hasUpstreamExecutionAttempt(errExec) {
-					upstreamErr = errExec
-				}
 				if errCtx := execCtx.Err(); errCtx != nil {
 					m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, errExec, false, executionSeq)
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				if refreshed, okRefresh, errRefresh := m.refreshAfterUnauthorizedForRequest(refreshCtx, auth, errExec, didRefreshOnUnauthorized || errIntercept != nil, execOpts.Headers); errRefresh != nil {
+					return cliproxyexecutor.Response{}, errRefresh
+				} else if okRefresh {
+					preRefreshExecErr = errExec
 					auth = refreshed
+					activeAuth.Store(auth)
 					publishSelectedAuthMetadata(execOpts.Metadata, auth)
 					didRefreshOnUnauthorized = true
-					execCtx = m.newUpstreamAttemptContext(execCtx)
+					execCtx = refreshExecCtx(m.newUpstreamAttemptContext(execCtx))
 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					durationRetry := time.Since(startRetry)
 					if errExec != nil {
-						if hasUpstreamExecutionAttempt(errExec) {
-							upstreamErr = errExec
-						}
 						warnLogUpstreamFailure(execCtx, entry, provider, upstreamModel, auth, durationRetry, errExec)
 						if errCtx := execCtx.Err(); errCtx != nil {
 							m.recordCanceledUpstreamCooldown(execCtx, auth, provider, resultModel, routeModel, execOpts, errExec, false, executionSeq)
@@ -1573,42 +2195,61 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			}
 			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, Options: execOpts, SkipQuotaObservation: true, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
 					result.RetryAfter = ra
 				}
+				if statusCodeFromError(errExec) == http.StatusPaymentRequired && auth != nil {
+					recordRequestRefusedAuth(ctx, auth.ID)
+				} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
+					recordRequestRetryRefusedAuth(ctx, auth.ID)
+				}
 				action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
-				applyRequestScopedActionToResult(action, okAction, &result)
+				applyRequestScopedActionToResult(errExec, action, okAction, &result)
 				// Some Anthropic-compatible upstreams and plugin executors do not
 				// implement count_tokens and return a generic endpoint 404 or an
 				// explicit 501 / unsupported-capability error. Record the failure
 				// for hooks and metrics without suspending a model that remains
 				// usable through the messages endpoint.
+				if okAction && !isRequestStopError(errExec) && !isAntigravityTerminalPolicyStopError(provider, errExec) && !isRequestScopedStop(action, okAction) {
+					errExec = wrapRequestScopedContinueError(errExec)
+				}
 				if isCountTokensEndpointNotFoundError(errExec, execReq.Model) && (result.Error == nil || result.Error.Code != ErrorCodeForceCooldown) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
-					if isCredentialScopedError(errExec) {
+					if isCredentialScopedError(errExec) && classifyAntigravityPolicyStopForProvider(provider, errExec) != antigravityPolicyStopRequestOnly {
 						result.CredentialScope = true
 					}
 					m.MarkResult(execCtx, result)
 					errExec = annotateTrustedRetryAfterByHint(errExec)
+				}
+				if hasUpstreamExecutionAttempt(errExec) {
 					syncPreferredUpstreamError(&upstreamErr, errExec)
+				} else if preRefreshExecErr != nil {
+					syncPreferredUpstreamError(&upstreamErr, preRefreshExecErr)
+				}
+				if isRequestStopError(errExec) {
+					return cliproxyexecutor.Response{}, errExec
+				}
+				if isAntigravityTerminalPolicyStopError(provider, errExec) {
+					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 				}
 				if okAction {
 					if isRequestScopedStop(action, okAction) {
 						return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 					}
 					authErr = errExec
-					if result.CredentialScope {
+					if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 						break
 					}
 					continue
 				}
-				if isRequestInvalidError(errExec) {
+				if isTerminalRequestStopErrorForProvider(provider, errExec) || (!isCredentialScopedError(errExec) && isRequestInvalidError(errExec)) {
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
-				if result.CredentialScope {
+				if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(provider, result.RetryAfter) {
 					break
 				}
 				continue
@@ -1637,7 +2278,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				}
 				continue
 			}
-			if isRequestInvalidError(authErr) {
+			if isTerminalRequestStopErrorForProvider(provider, authErr) || (!isCredentialScopedError(authErr) && isRequestInvalidError(authErr)) {
 				return cliproxyexecutor.Response{}, authErr
 			}
 			lastErr = keepPreferredCandidateError(lastErr, authErr)
@@ -1657,11 +2298,17 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	responseAlias := requestedModelAliasFromOptions(opts, routeModel)
 	executionModel, restoreExecutionModel := executionModelForAuthSelection(opts, req.Model)
 	opts = ensureRequestedModelMetadata(opts, routeModel)
+	clearSchedulerSelectionID(opts.Metadata)
+	baseMetadata := opts.Metadata
 	homeMode := m.HomeEnabled()
 	homeAuthCount := 1
 	tried := make(map[string]struct{})
 	homeExcludedAuthIDs := make(map[string]struct{})
 	for authID := range requestRefusedAuthsFromContext(ctx) {
+		tried[authID] = struct{}{}
+		homeExcludedAuthIDs[authID] = struct{}{}
+	}
+	for authID := range requestRetryRefusedAuthsFromContext(ctx) {
 		tried[authID] = struct{}{}
 		homeExcludedAuthIDs[authID] = struct{}{}
 	}
@@ -1678,6 +2325,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	lastHomeAuthID := ""
 	homeSameAuthRetryPending := false
 	attempted := make(map[string]struct{})
+	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
@@ -1693,8 +2341,25 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 			return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 		}
-		opts.Metadata = cloneRequestMetadata(opts.Metadata)
+		opts.Metadata = cloneRequestMetadata(baseMetadata)
+		keepalivePayload := opts.OriginalRequest
+		if len(keepalivePayload) == 0 {
+			keepalivePayload = req.Payload
+		}
+		isAntigravityKeepalive := cliproxysession.IsAntigravityPromptCacheKeepalivePayload(keepalivePayload) && mayRouteAntigravityKeepalive(providers)
+		setAntigravityKeepaliveMetadata(&opts, isAntigravityKeepalive)
+		setCountTokensOperationMetadata(&opts, false)
+		if !homeMode && lastAttemptedAuthID != "" {
+			// Preserve the mid-round selected_auth_id signal for scheduler plugins (#7434)
+			// as a one-shot signal after an executed failure without carrying over
+			// affinity/LCP, selection_id, or index keys from prior attempts.
+			opts.Metadata[cliproxyexecutor.SelectedAuthMetadataKey] = lastAttemptedAuthID
+			lastAttemptedAuthID = ""
+		}
 		pickOpts := opts
+		if len(pickOpts.OriginalRequest) == 0 && isAntigravityKeepalive {
+			pickOpts.OriginalRequest = req.Payload
+		}
 		if homeMode {
 			pickOpts = withHomeRetryRound(pickOpts, retryRound)
 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
@@ -1707,6 +2372,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		var provider string
 		var errPick error
 		if homeMode {
+			pickOpts = withHomeAffinityProvider(pickOpts, providers)
 			selection, errPick = m.pickHomeDispatchSelection(ctx, routeModel, pickOpts)
 			if selection != nil {
 				auth = selection.CloneAuthForRoute(routeModel)
@@ -1714,7 +2380,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				provider = selection.Provider
 			}
 		} else {
-			auth, executor, provider, errPick = m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
 			}
@@ -1802,6 +2468,11 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		}
 
+		keepaliveForProvider := isAntigravityKeepalive && canonicalSchedulingProvider(provider) == "antigravity"
+		setAntigravityKeepaliveMetadata(&opts, keepaliveForProvider)
+		if homeMode {
+			setAntigravityKeepaliveMetadata(&pickOpts, keepaliveForProvider)
+		}
 		entry := logEntryWithRequestID(ctx)
 		debugLogAuthSelection(entry, auth, provider, routeModel)
 		if selection != nil {
@@ -1821,10 +2492,8 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				return nil, errBind
 			}
 		}
-		if rt := m.roundTripperFor(auth); rt != nil {
-			execCtx = context.WithValue(execCtx, roundTripperContextKey{}, rt)
-			execCtx = context.WithValue(execCtx, "cliproxy.roundtripper", rt)
-		}
+		execCtx = m.WithAuthTransport(execCtx, auth)
+		execCtx = m.withAntigravityModelState(execCtx, auth)
 		// Enrich before auth preparation so prepare-stage usage records observe the client request.
 		if homeMode {
 			clearSchedulerSelectionID(opts.Metadata)
@@ -1862,20 +2531,34 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 			continue
 		}
-		attempted[auth.ID] = struct{}{}
+		var crossAccountFailover bool
+		if selection != nil {
+			crossAccountFailover = selection.crossAccount || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), auth.ID)
+		} else {
+			crossAccountFailover = isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID)
+			attempted[auth.ID] = struct{}{}
+			recordRequestAttemptedAuth(ctx, auth.ID)
+			if authID := strings.TrimSpace(auth.ID); authID != "" {
+				lastAttemptedAuthID = authID
+			}
+		}
 		publishSelectedAuthMetadata(opts.Metadata, auth)
+		if homeMode {
+			syncPublishedSelectedAuthMetadata(pickOpts.Metadata, opts.Metadata)
+		}
 		var preparedAuth *Auth
 		var errPrepare error
 		if selection != nil {
-			preparedAuth, errPrepare = m.prepareHomeRequestAuth(execCtx, executor, selection)
+			preparedAuth, errPrepare = m.prepareHomeRequestAuth(execCtx, selection, models[0])
 		} else {
 			preparedAuth, errPrepare = m.prepareRequestAuth(execCtx, executor, auth)
 		}
 		if errPrepare != nil {
-			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
-			if hasUpstreamExecutionAttempt(errPrepare) {
-				upstreamErr = errPrepare
+			if preparedAuth != nil {
+				auth = preparedAuth
 			}
+			errPrepare = markUpstreamExecutionAttemptFromContext(execCtx, errPrepare)
+			errPrepare = markAttemptProvider(errPrepare, provider)
 			if errCtx := execCtx.Err(); errCtx != nil {
 				if selection != nil {
 					releaseAttempt()
@@ -1900,10 +2583,16 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 			}
 			stateModel := m.selectionModelKeyForAuth(auth, routeModel)
-			if stateModel == "" {
+			if selection != nil && selection.ExecutorPlugin != "" {
+				stateModel = models[0]
+			} else if stateModel == "" {
 				stateModel = canonicalModelKey(routeModel)
 			}
-			result := Result{AuthID: auth.ID, Provider: provider, Model: stateModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(errPrepare), Options: pickOpts, AccessToken: authAccessTokenForRequest(execCtx, auth, pickOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch}
+			prepareOpts := pickOpts
+			if selection != nil {
+				prepareOpts.Metadata = applyHomeSelectionSessionMetadata(pickOpts.Metadata, selection)
+			}
+			result := Result{AuthID: auth.ID, Provider: provider, Model: stateModel, RouteModel: routeModel, Success: false, Error: resultErrorFromError(errPrepare), Options: prepareOpts, AccessToken: authAccessTokenForRequest(execCtx, auth, prepareOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch}
 			if ra := retryAfterFromError(errPrepare); ra != nil {
 				result.RetryAfter = ra
 			}
@@ -1911,7 +2600,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				result.CredentialScope = true
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
-			applyRequestScopedActionToResult(action, okAction, &result)
+			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
 			if selection != nil {
 				m.reportHomeResult(execCtx, result, auth)
 				releaseAttempt()
@@ -1919,14 +2608,29 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				m.MarkResult(execCtx, result)
 			}
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
+			if okAction && !isRequestStopError(errPrepare) && !isAntigravityTerminalPolicyStopError(provider, errPrepare) && !isRequestScopedStop(action, okAction) {
+				errPrepare = wrapRequestScopedContinueError(errPrepare)
+			}
 			syncPreferredUpstreamError(&upstreamErr, errPrepare)
+			if isRequestStopError(errPrepare) {
+				if selection != nil {
+					selection.End("request_stopped")
+				}
+				return nil, errPrepare
+			}
+			if isAntigravityTerminalPolicyStopError(provider, errPrepare) {
+				if selection != nil {
+					selection.End("request_stopped")
+				}
+				return nil, wrapRequestStopError(errPrepare)
+			}
 			if isRequestScopedStop(action, okAction) {
 				if selection != nil {
 					selection.End("request_stopped")
 				}
 				return nil, wrapRequestStopError(errPrepare)
 			}
-			if !okAction && isRequestInvalidError(errPrepare) {
+			if isTerminalRequestStopErrorForProvider(provider, errPrepare) || (!okAction && !isCredentialScopedError(errPrepare) && isRequestInvalidError(errPrepare)) {
 				if selection != nil {
 					selection.End("request_invalid")
 				}
@@ -1947,28 +2651,19 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			auth = preparedAuth
 		}
 		execReq := sanitizeDownstreamWebsocketFallbackRequest(execCtx, auth, req)
-		if selection != nil && !restoreExecutionModel {
+		restoreModel := restoreExecutionModel && (selection == nil || selection.ExecutorPlugin == "")
+		if selection != nil && !restoreModel {
 			execReq = attachResolvedHomeModelInfo(execReq, auth, routeModel, selection.modelInfo, selection.configurationUpdateSupport)
 		}
 		streamExecutionModel := ""
-		if restoreExecutionModel {
+		if restoreModel {
 			streamExecutionModel = executionModel
 		}
 		execOpts := opts
 		if selection != nil {
 			execOpts.ExecutionLifecycle = selection
-			if selection.CanonicalSessionID != "" {
-				meta := make(map[string]any, len(execOpts.Metadata)+2)
-				for k, v := range execOpts.Metadata {
-					meta[k] = v
-				}
-				meta[cliproxyexecutor.CanonicalSessionIDMetadataKey] = selection.CanonicalSessionID
-				if selection.ParentSessionID != "" && selection.ParentSessionID != selection.CanonicalSessionID {
-					meta[cliproxyexecutor.ParentSessionIDMetadataKey] = selection.ParentSessionID
-				} else {
-					delete(meta, cliproxyexecutor.ParentSessionIDMetadataKey)
-				}
-				execOpts.Metadata = meta
+			if selection.CanonicalSessionID != "" || selection.lcpAffinitySessionID != "" || selection.crossAccount {
+				execOpts.Metadata = applyHomeSelectionSessionMetadata(execOpts.Metadata, selection)
 			}
 		} else if pickOpts.Metadata != nil {
 			if canonicalID, ok := pickOpts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey]; ok {
@@ -1985,6 +2680,13 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				execOpts.Metadata = meta
 			}
 		}
+		if selection != nil {
+			if crossAccountFailover || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, nil, requestAttemptedAuthsFromContext(ctx), auth.ID) {
+				execOpts.Metadata = setCrossAccountFailoverMetadata(execOpts.Metadata)
+			}
+		} else if crossAccountFailover || isCrossAccountFailoverAttempt(pickOpts.Metadata, attempted, requestRefusedAuthsFromContext(ctx), requestAttemptedAuthsFromContext(ctx), auth.ID) {
+			execOpts.Metadata = setCrossAccountFailoverMetadata(execOpts.Metadata)
+		}
 		payload := execOpts.OriginalRequest
 		if len(payload) == 0 {
 			payload = execReq.Payload
@@ -1995,8 +2697,37 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			models = models[:1]
 			pooled = false
 		}
-		streamResult, errStream := m.executeStreamWithModelPool(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil)
+		var onHomeStreamAttempt func(*Auth)
+		if selection != nil {
+			onHomeStreamAttempt = func(attemptAuth *Auth) {
+				attemptedAuthID := ""
+				if attemptAuth != nil {
+					attemptedAuthID = strings.TrimSpace(attemptAuth.ID)
+				}
+				if attemptedAuthID == "" && auth != nil {
+					attemptedAuthID = strings.TrimSpace(auth.ID)
+				}
+				if attemptedAuthID != "" {
+					attempted[attemptedAuthID] = struct{}{}
+					recordRequestAttemptedAuth(ctx, attemptedAuthID)
+					lastAttemptedAuthID = attemptedAuthID
+				}
+			}
+		}
+		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
+			errStream = markAttemptProvider(errStream, provider)
+			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
+				recordRequestRefusedAuth(ctx, auth.ID)
+			} else if auth != nil && isAntigravityRetryDelayCeilingExceeded(provider, retryAfterFromError(errStream)) {
+				recordRequestRetryRefusedAuth(ctx, auth.ID)
+				if selection != nil {
+					homeExcludedAuthIDs[auth.ID] = struct{}{}
+				}
+			}
+			if auth != nil && isAntigravityProvider(provider) && isAntigravityCreditsEligibleAttemptError(errStream) {
+				recordRequestCreditsEligibleAuth(ctx, auth.ID)
+			}
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, auth.ID)
 				if selection != nil {
@@ -2014,19 +2745,15 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 				continue
 			}
-			if hasUpstreamExecutionAttempt(errStream) {
-				upstreamErr = errStream
-			}
-			action, okAction := matchRequestScopedErrorAction(auth, errStream, m.requestScopedErrorConfig(execCtx))
-			stoppedByRule := isRequestStopError(errStream) || isRequestScopedStop(action, okAction)
-			if stoppedByRule || (!okAction && (isRequestInvalidError(errStream) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream))) {
+			syncPreferredUpstreamError(&upstreamErr, errStream)
+			if isTerminalRequestStopErrorForProvider(provider, errStream) || isTOSViolationErrorForProvider(provider, errStream) || (!IsRequestScopedContinueError(errStream) && ((!isCredentialScopedError(errStream) && isRequestInvalidError(errStream)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream))) {
 				// Only redispatch needs a release acknowledgement. Preserve the final
 				// response even when Home cannot acknowledge the released admission.
 				if selection != nil {
 					releaseAttempt()
 					selection.End("request_stopped")
 				}
-				if stoppedByRule {
+				if isAntigravityTerminalPolicyStopError(provider, errStream) && !isRequestStopError(errStream) {
 					return nil, wrapRequestStopError(errStream)
 				}
 				return nil, errStream
@@ -2050,16 +2777,6 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 			if errCtx := execCtx.Err(); errCtx != nil && ctx != nil && ctx.Err() != nil {
 				return nil, errCtx
-			}
-			if okAction {
-				lastErr = keepPreferredCandidateError(lastErr, errStream)
-				if homeMode {
-					roundTiming.Observe(errStream)
-				}
-				if homeMode {
-					homeAuthCount++
-				}
-				continue
 			}
 			lastErr = keepPreferredCandidateError(lastErr, errStream)
 			if homeMode {
@@ -2110,15 +2827,151 @@ func withAttemptedAuthTracker(opts cliproxyexecutor.Options, attempted map[strin
 	return opts
 }
 
+type metadataCloneVisitKey struct {
+	ptr      uintptr
+	capacity int
+	isSlice  bool
+	typ      reflect.Type
+}
+
+var metadataMapAnyType = reflect.TypeFor[map[string]any]()
+
 func cloneRequestMetadata(src map[string]any) map[string]any {
 	if len(src) == 0 {
 		return make(map[string]any, 4)
 	}
 	dst := make(map[string]any, len(src)+4)
+	var visited map[metadataCloneVisitKey]any
+	rootKey := metadataCloneVisitKey{ptr: reflect.ValueOf(src).Pointer()}
 	for k, v := range src {
-		dst[k] = v
+		dst[k] = cloneRequestMetadataValue(v, rootKey, dst, &visited)
 	}
 	return dst
+}
+
+func cloneRequestMetadataValue(v any, rootKey metadataCloneVisitKey, rootDst map[string]any, visited *map[metadataCloneVisitKey]any) any {
+	switch v.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, float32, float64, func(string):
+		return v
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.IsNil() {
+			return v
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer()}
+		if key == rootKey {
+			if rv.Type() == metadataMapAnyType {
+				return rootDst
+			}
+			return reflect.ValueOf(rootDst).Convert(rv.Type()).Interface()
+		}
+		if *visited == nil {
+			*visited = make(map[metadataCloneVisitKey]any)
+		} else if existing, ok := (*visited)[key]; ok {
+			ev := reflect.ValueOf(existing)
+			if ev.Type() == rv.Type() {
+				return existing
+			}
+			return ev.Convert(rv.Type()).Interface()
+		}
+		cloned := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		(*visited)[key] = cloned.Interface()
+		elemType := rv.Type().Elem()
+		iter := rv.MapRange()
+		for iter.Next() {
+			cloned.SetMapIndex(iter.Key(), cloneReflectMetadataElement(iter.Value(), elemType, rootKey, rootDst, visited))
+		}
+		return cloned.Interface()
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v
+		}
+		if rv.Cap() == 0 {
+			return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+		}
+		elemType := rv.Type().Elem()
+		if elemType.Size() == 0 {
+			return reflect.MakeSlice(rv.Type(), rv.Len(), rv.Cap()).Interface()
+		}
+		key := metadataCloneVisitKey{ptr: rv.Pointer(), capacity: rv.Cap(), isSlice: true, typ: elemType}
+		if *visited == nil {
+			*visited = make(map[metadataCloneVisitKey]any)
+		} else if existing, ok := (*visited)[key]; ok {
+			ev := reflect.ValueOf(existing)
+			if ev.Type() != rv.Type() {
+				ev = ev.Convert(rv.Type())
+			}
+			return ev.Slice(0, rv.Len()).Interface()
+		}
+		clonedFull := reflect.MakeSlice(rv.Type(), rv.Cap(), rv.Cap())
+		(*visited)[key] = clonedFull.Interface()
+		fullSrc := rv.Slice(0, rv.Cap())
+		switch elemType.Kind() {
+		case reflect.Map, reflect.Slice, reflect.Array, reflect.Struct, reflect.Interface:
+			for i := 0; i < rv.Cap(); i++ {
+				clonedFull.Index(i).Set(cloneReflectMetadataElement(fullSrc.Index(i), elemType, rootKey, rootDst, visited))
+			}
+		default:
+			reflect.Copy(clonedFull, fullSrc)
+		}
+		return clonedFull.Slice(0, rv.Len()).Interface()
+	case reflect.Array:
+		cloned := reflect.New(rv.Type()).Elem()
+		elemType := rv.Type().Elem()
+		for i := 0; i < rv.Len(); i++ {
+			cloned.Index(i).Set(cloneReflectMetadataElement(rv.Index(i), elemType, rootKey, rootDst, visited))
+		}
+		return cloned.Interface()
+	case reflect.Struct:
+		rt := rv.Type()
+		var cloned reflect.Value
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			fv := rv.Field(i)
+			switch fv.Kind() {
+			case reflect.Map, reflect.Slice, reflect.Array, reflect.Struct, reflect.Interface:
+				if !cloned.IsValid() {
+					cloned = reflect.New(rt).Elem()
+					cloned.Set(rv)
+				}
+				cloned.Field(i).Set(cloneReflectMetadataElement(fv, sf.Type, rootKey, rootDst, visited))
+			}
+		}
+		if !cloned.IsValid() {
+			return v
+		}
+		return cloned.Interface()
+	default:
+		return v
+	}
+}
+
+func cloneReflectMetadataElement(elem reflect.Value, elemType reflect.Type, rootKey metadataCloneVisitKey, rootDst map[string]any, visited *map[metadataCloneVisitKey]any) reflect.Value {
+	switch elem.Kind() {
+	case reflect.Interface:
+		if elem.IsNil() {
+			return reflect.Zero(elemType)
+		}
+		clonedVal := cloneRequestMetadataValue(elem.Interface(), rootKey, rootDst, visited)
+		if clonedVal == nil {
+			return reflect.Zero(elemType)
+		}
+		return reflect.ValueOf(clonedVal)
+	case reflect.Map, reflect.Slice:
+		if elem.IsNil() {
+			return elem
+		}
+		return reflect.ValueOf(cloneRequestMetadataValue(elem.Interface(), rootKey, rootDst, visited))
+	case reflect.Array, reflect.Struct:
+		return reflect.ValueOf(cloneRequestMetadataValue(elem.Interface(), rootKey, rootDst, visited))
+	default:
+		return elem
+	}
 }
 
 func ensureRequestedModelMetadata(opts cliproxyexecutor.Options, requestedModel string) cliproxyexecutor.Options {
@@ -2514,24 +3367,47 @@ func mergeHomePreparedSnapshot(base, current, prepared *Auth) *Auth {
 }
 
 // prepareHomeRequestAuth prepares a dispatch auth without reading or updating local auth state.
-func (m *Manager) prepareHomeRequestAuth(ctx context.Context, executor ProviderExecutor, selection *HomeDispatchSelection) (*Auth, error) {
+func (m *Manager) prepareHomeRequestAuth(ctx context.Context, selection *HomeDispatchSelection, upstreamModel string) (*Auth, error) {
 	if selection == nil {
 		return nil, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, homeAuthPreparationModelKey{}, canonicalModelKey(upstreamModel))
 	auth := selection.CloneAuth()
-	prepared, errPrepare := m.prepareHomeAuthSnapshot(ctx, executor, auth)
+	if errOwnership := verifyAntigravityRequestCredential(ctx, selection.Provider, auth, false); errOwnership != nil {
+		return nil, errOwnership
+	}
+	credentialExecutor := selection.Executor
+	if selection.ExecutorPlugin != "" {
+		credentialExecutor = selection.authExecutor
+	}
+	prepared, errPrepare := m.prepareHomeAuthSnapshot(ctx, credentialExecutor, auth, selection.ExecutorPlugin != "")
 	if errPrepare != nil {
 		warnLogHomeCredentialFailure(ctx, "request_auth_preparation", selection.Provider, auth, errPrepare)
+	} else if selection.ExecutorPlugin != "" && prepared != auth {
+		preserveHomeRoutingAttributes(prepared, auth)
+	}
+	if errPrepare == nil {
+		errPrepare = verifyPreparedAntigravityCredential(ctx, selection.Provider, auth, prepared)
 	}
 	return prepared, errPrepare
 }
 
-func (m *Manager) prepareHomeAuthSnapshot(ctx context.Context, executor ProviderExecutor, auth *Auth) (*Auth, error) {
+func (m *Manager) prepareHomeAuthSnapshot(ctx context.Context, executor ProviderExecutor, auth *Auth, delegated bool) (*Auth, error) {
 	if m == nil || executor == nil || auth == nil {
 		return auth, nil
 	}
 	preparer, ok := executor.(RequestAuthPreparer)
-	if !ok || preparer == nil || !preparer.ShouldPrepareRequestAuth(auth) {
+	if !ok || preparer == nil {
+		return auth, nil
+	}
+	shouldPrepare := preparer.ShouldPrepareRequestAuth
+	if providerPreparer, okProvider := preparer.(HomePluginRequestAuthPreparer); delegated && okProvider {
+		shouldPrepare = providerPreparer.ShouldPrepareHomePluginRequestAuth
+	}
+	if !shouldPrepare(auth) {
 		return auth, nil
 	}
 	if ctx == nil {
@@ -2543,7 +3419,7 @@ func (m *Manager) prepareHomeAuthSnapshot(ctx context.Context, executor Provider
 
 	prepareDirect := func(callCtx context.Context) (*Auth, error) {
 		target := auth.Clone()
-		if !preparer.ShouldPrepareRequestAuth(target) {
+		if !shouldPrepare(target) {
 			return target, nil
 		}
 		updated, errPrepare := preparer.PrepareRequestAuth(callCtx, target)
@@ -2603,7 +3479,7 @@ func (m *Manager) prepareHomeAuthSnapshot(ctx context.Context, executor Provider
 				close(flight.done)
 			}()
 
-			if !preparer.ShouldPrepareRequestAuth(snapshot) {
+			if !shouldPrepare(snapshot) {
 				flight.result = snapshot
 				return
 			}
@@ -2660,14 +3536,51 @@ func (m *Manager) prepareRequestAuth(ctx context.Context, executor ProviderExecu
 	return m.PrepareRequestAuth(ctx, preparer, auth)
 }
 
-// PrepareRequestAuth prepares a registered credential using the same serialization
-// and lifecycle checks as normal request execution. Management tools use this path too.
-func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPreparer, auth *Auth) (*Auth, error) {
-	if m == nil || preparer == nil || auth == nil || !preparer.ShouldPrepareRequestAuth(auth) {
+func (m *Manager) prepareRequestAuthAtVersion(ctx context.Context, executor ProviderExecutor, auth *Auth, expectedEpoch, expectedVersion uint64) (*Auth, error) {
+	if m == nil || executor == nil || auth == nil {
+		return auth, nil
+	}
+	preparer, ok := executor.(RequestAuthPreparer)
+	if !ok {
 		return auth, nil
 	}
 
+	return m.prepareRequestAuthInternal(ctx, preparer, auth, expectedEpoch, expectedVersion)
+}
+
+// PrepareRequestAuth prepares a registered credential using the same serialization
+// and lifecycle checks as normal request execution. Management tools use this path too.
+func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPreparer, auth *Auth) (*Auth, error) {
+	return m.prepareRequestAuthInternal(ctx, preparer, auth, 0, 0)
+}
+
+func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer RequestAuthPreparer, auth *Auth, expectedEpoch, expectedVersion uint64) (prepared *Auth, err error) {
+	if m == nil || preparer == nil || auth == nil {
+		return auth, nil
+	}
+	provider := auth.Provider
+	if errOwnership := verifyAntigravityRequestCredential(ctx, provider, auth, false); errOwnership != nil {
+		return nil, errOwnership
+	}
+	defer func() {
+		if err == nil {
+			err = verifyPreparedAntigravityCredential(ctx, provider, auth, prepared)
+		}
+	}()
 	id := strings.TrimSpace(auth.ID)
+	if !preparer.ShouldPrepareRequestAuth(auth) {
+		if expectedVersion != 0 && id != "" {
+			current, okCurrent := m.GetByID(id)
+			if !okCurrent || current == nil {
+				return nil, errVerifyCredentialRemoved
+			}
+			if (expectedEpoch != 0 && current.RegistrationEpoch != expectedEpoch) || current.CredentialVersion != expectedVersion {
+				return nil, errVerifyCredentialSuperseded
+			}
+		}
+		return auth, nil
+	}
+
 	if id == "" {
 		return preparer.PrepareRequestAuth(ctx, auth.Clone())
 	}
@@ -2686,27 +3599,108 @@ func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPr
 	}
 	m.mu.RUnlock()
 	if target == nil {
+		if expectedVersion != 0 {
+			return nil, errVerifyCredentialRemoved
+		}
 		return nil, fmt.Errorf("prepare %s auth: credential no longer registered", prepareProviderLabel(auth.Provider))
 	}
+	if expectedVersion != 0 && ((expectedEpoch != 0 && target.RegistrationEpoch != expectedEpoch) || target.CredentialVersion != expectedVersion) {
+		return nil, errVerifyCredentialSuperseded
+	}
 
+	// The backing record may have changed since selection; verify the actual
+	// snapshot before allowing preparation to perform network I/O.
+	if errOwnership := verifyPreparedAntigravityCredential(ctx, provider, auth, target); errOwnership != nil {
+		return nil, errOwnership
+	}
 	if !preparer.ShouldPrepareRequestAuth(target) {
 		return target, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	base := target.Clone()
-	updated, errPrepare := preparer.PrepareRequestAuth(ctx, base.Clone())
+	currentExpectedVersion := expectedVersion
+	var latestCommitted *Auth
+	prepOpts := executionAuthRefreshOptions{
+		holdRefreshLock: true,
+		expectedEpoch:   expectedEpoch,
+		onAuthUpdated: func(saved *Auth) {
+			if saved != nil {
+				base = saved.Clone()
+				latestCommitted = saved.Clone()
+			}
+		},
+	}
+	if expectedVersion != 0 {
+		prepOpts.expectedVersion = &currentExpectedVersion
+	}
+	prepCtx := m.withExecutionAuthRefresh(ctx, prepOpts)
+	updated, errPrepare := preparer.PrepareRequestAuth(prepCtx, base.Clone())
+	if expectedVersion != 0 {
+		currentAfter, okAfter := m.GetByID(id)
+		if !okAfter || currentAfter == nil {
+			return nil, errVerifyCredentialRemoved
+		}
+		if (expectedEpoch != 0 && currentAfter.RegistrationEpoch != expectedEpoch) || currentAfter.CredentialVersion != currentExpectedVersion {
+			return nil, errVerifyCredentialSuperseded
+		}
+	}
 	if errPrepare != nil {
+		if latestCommitted != nil {
+			return latestCommitted, errPrepare
+		}
 		return auth, errPrepare
 	}
 	if updated == nil {
+		if latestCommitted != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				return latestCommitted, errCtx
+			}
+			return latestCommitted, nil
+		}
 		return target, nil
 	}
+	if latestCommitted != nil && preparedAuthMatchesBase(base, updated) {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return latestCommitted, errCtx
+		}
+		return latestCommitted, nil
+	}
 
-	saved, errUpdate := m.UpdatePreparedAuth(ctx, base, updated)
+	if errOwnership := verifyPreparedAntigravityCredential(ctx, provider, base, updated); errOwnership != nil {
+		return nil, errOwnership
+	}
+	commitCtx := context.WithoutCancel(ctx)
+	if expectedVersion != 0 {
+		saved, committed, baseSuperseded, errUpdate := m.updatePreparedAuthStrict(commitCtx, base, updated)
+		if errUpdate != nil {
+			if strings.Contains(errUpdate.Error(), "stale registration epoch") {
+				return nil, errVerifyCredentialSuperseded
+			}
+			return nil, errUpdate
+		}
+		if saved == nil {
+			return nil, errVerifyCredentialRemoved
+		}
+		if !committed || baseSuperseded {
+			return nil, errVerifyCredentialSuperseded
+		}
+		if errCtx := ctx.Err(); errCtx != nil {
+			return saved, errCtx
+		}
+		return saved, nil
+	}
+
+	saved, errUpdate := m.UpdatePreparedAuth(commitCtx, base, updated)
 	if errUpdate != nil {
 		return nil, errUpdate
 	}
 	if saved != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return saved, errCtx
+		}
 		return saved, nil
 	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
@@ -2891,6 +3885,22 @@ func publishSelectedAuthMetadata(meta map[string]any, auth *Auth) {
 	}
 }
 
+func syncPublishedSelectedAuthMetadata(dst, src map[string]any) {
+	if dst == nil || src == nil {
+		return
+	}
+	if authID, ok := src[cliproxyexecutor.SelectedAuthMetadataKey]; ok {
+		dst[cliproxyexecutor.SelectedAuthMetadataKey] = authID
+	} else {
+		delete(dst, cliproxyexecutor.SelectedAuthMetadataKey)
+	}
+	if authIndex, ok := src[cliproxyexecutor.SelectedAuthIndexMetadataKey]; ok {
+		dst[cliproxyexecutor.SelectedAuthIndexMetadataKey] = authIndex
+	} else {
+		delete(dst, cliproxyexecutor.SelectedAuthIndexMetadataKey)
+	}
+}
+
 func (m *Manager) executorFor(provider string) ProviderExecutor {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -2900,6 +3910,15 @@ func (m *Manager) executorFor(provider string) ProviderExecutor {
 
 // roundTripperContextKey is an unexported context key type to avoid collisions.
 type roundTripperContextKey struct{}
+
+// WithAuthTransport applies the same per-account transport to inference and model discovery.
+func (m *Manager) WithAuthTransport(ctx context.Context, auth *Auth) context.Context {
+	if rt := m.roundTripperFor(auth); rt != nil {
+		ctx = context.WithValue(ctx, roundTripperContextKey{}, rt)
+		return context.WithValue(ctx, "cliproxy.roundtripper", rt)
+	}
+	return ctx
+}
 
 // roundTripperFor retrieves an HTTP RoundTripper for the given auth if a provider is registered.
 func (m *Manager) roundTripperFor(auth *Auth) http.RoundTripper {
@@ -3118,18 +4137,36 @@ func (m *Manager) InjectCredentials(req *http.Request, authID string) error {
 	}
 	m.mu.RLock()
 	a := m.auths[authID]
+	var authClone *Auth
 	var exec ProviderExecutor
 	if a != nil {
+		authClone = a.Clone()
 		exec, _ = m.executorLocked(executorKeyFromAuth(a))
 	}
 	m.mu.RUnlock()
-	if a == nil || exec == nil {
+	if authClone == nil || exec == nil {
 		return nil
 	}
 	if p, ok := exec.(RequestPreparer); ok && p != nil {
-		return p.PrepareRequest(req, a)
+		return m.prepareHTTPRequestWithExecutionAuthRefresh(req, authClone, p)
 	}
 	return nil
+}
+
+func (m *Manager) prepareHTTPRequestWithExecutionAuthRefresh(req *http.Request, auth *Auth, preparer RequestPreparer) error {
+	origCtx := req.Context()
+	if errOwnership := verifyAntigravityRequestCredential(origCtx, auth.Provider, auth, false); errOwnership != nil {
+		return errOwnership
+	}
+	prepCtx := m.withExecutionAuthRefresh(origCtx, executionAuthRefreshOptions{})
+	prepReq := req.WithContext(prepCtx)
+	errPrep := preparer.PrepareRequest(prepReq, auth)
+	finalCtx := origCtx
+	if updatedCtx := prepReq.Context(); updatedCtx != prepCtx {
+		finalCtx = context.WithValue(updatedCtx, executionAuthRefreshContextKey{}, nil)
+	}
+	*req = *prepReq.WithContext(finalCtx)
+	return errPrep
 }
 
 // PrepareHttpRequest injects provider credentials into the supplied HTTP request.
@@ -3158,7 +4195,7 @@ func (m *Manager) PrepareHttpRequest(ctx context.Context, auth *Auth, req *http.
 	if !ok || preparer == nil {
 		return &Error{Code: "not_supported", Message: "executor does not support http request preparation"}
 	}
-	return preparer.PrepareRequest(req, auth)
+	return m.prepareHTTPRequestWithExecutionAuthRefresh(req, auth, preparer)
 }
 
 // NewHttpRequest constructs a new HTTP request and injects provider credentials into it.
@@ -3206,7 +4243,10 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	if exec == nil {
 		return nil, &Error{Code: "provider_not_found", Message: "executor not registered for provider: " + providerKey}
 	}
-	return exec.HttpRequest(ctx, auth, req)
+	if ctx == nil {
+		ctx = req.Context()
+	}
+	return exec.HttpRequest(m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{}), auth, req)
 }
 
 func ensureCanonicalSessionMetadata(metadata map[string]any, headers http.Header, payload []byte) map[string]any {
@@ -3300,6 +4340,251 @@ func syncMetadataSessionToContext(ctx context.Context, metadata map[string]any) 
 	return util.WithSessionID(ctx, clientMeta.SessionID)
 }
 
+func modelModalitiesContain(modalities []string, target string) bool {
+	for _, modality := range modalities {
+		if strings.EqualFold(strings.TrimSpace(modality), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func modelSupportsTextProbeModalities(info *registry.ModelInfo) bool {
+	if info == nil {
+		return false
+	}
+	if len(info.SupportedInputModalities) > 0 && !modelModalitiesContain(info.SupportedInputModalities, "text") {
+		return false
+	}
+	if len(info.SupportedOutputModalities) > 0 && !modelModalitiesContain(info.SupportedOutputModalities, "text") {
+		return false
+	}
+	return true
+}
+
+func selectVerifyInferenceModel(models []*registry.ModelInfo) string {
+	var nonThinking, zeroAllowed, firstText, textModalityFallback, fallback string
+	for _, info := range models {
+		if info == nil {
+			continue
+		}
+		id := strings.TrimSpace(info.ID)
+		if id == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = id
+		}
+		if !modelSupportsTextProbeModalities(info) {
+			continue
+		}
+		lowerID := strings.ToLower(id)
+		if strings.Contains(lowerID, "image") || strings.Contains(lowerID, "video") {
+			if textModalityFallback == "" {
+				textModalityFallback = id
+			}
+			continue
+		}
+		if firstText == "" {
+			firstText = id
+		}
+		if info.Thinking == nil {
+			if nonThinking == "" {
+				nonThinking = id
+			}
+			continue
+		}
+		if info.Thinking.ZeroAllowed && zeroAllowed == "" {
+			zeroAllowed = id
+		}
+	}
+	switch {
+	case nonThinking != "":
+		return nonThinking
+	case zeroAllowed != "":
+		return zeroAllowed
+	case firstText != "":
+		return firstText
+	case textModalityFallback != "":
+		return textModalityFallback
+	default:
+		return fallback
+	}
+}
+
+func resolveVerifyInferenceRouteModel(auth *Auth, provider, model string) (string, error) {
+	if routeModel := strings.TrimSpace(model); routeModel != "" {
+		return routeModel, nil
+	}
+	if auth != nil {
+		if selected := selectVerifyInferenceModel(registry.GetGlobalRegistry().GetModelsForClient(auth.ID)); selected != "" {
+			return selected, nil
+		}
+	}
+	switch provider {
+	case "codex", "openai":
+		return "gpt-5", nil
+	default:
+		return "", &Error{
+			Code:       "model_required",
+			Message:    fmt.Sprintf("no registered models available for %s credential; specify a model or wait for model discovery", provider),
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+}
+
+func buildVerifyInferencePayload(provider, verifyModel string) []byte {
+	doc := ojson.NewDocString(`{"model":"","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"ping"}]}],"store":false}`)
+	_ = doc.Set("model", verifyModel)
+	if provider == "codex" {
+		// Codex upstreams reject integer max_output_tokens below 16, so the minimal
+		// verification budget must sit at that floor. Other providers omit
+		// max_output_tokens to avoid rejecting or truncating thinking models.
+		_ = doc.Set("max_output_tokens", 16)
+	}
+	return doc.Bytes()
+}
+
+func verifyCancellationError(execCtx context.Context, auth *Auth, err error) error {
+	if execCtx != nil {
+		if errCtx := execCtx.Err(); errCtx != nil {
+			return errCtx
+		}
+	}
+	return claudeOAuthRequestCancellation(execCtx, auth, err)
+}
+
+func verifyCredentialSupersededError() *Error {
+	return &Error{
+		Code:       "credential_superseded",
+		Message:    "credential was replaced during verification; re-run verification for the new credential",
+		HTTPStatus: http.StatusConflict,
+	}
+}
+
+func verifyCredentialRemovedError() *Error {
+	return &Error{
+		Code:       "auth_not_found",
+		Message:    "credential was removed during verification",
+		HTTPStatus: http.StatusConflict,
+	}
+}
+
+// tryRefreshVerifyAuthAfterUnauthorized refreshes an account-pinned credential
+// once after a 401 while fencing on both RegistrationEpoch and CredentialVersion
+// so an external replacement with the same ID fails with 409 credential_superseded
+// instead of retrying or verifying the replacement credential.
+func (m *Manager) tryRefreshVerifyAuthAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders http.Header, credVersion, regEpoch uint64) (*Auth, bool, error) {
+	if m == nil || auth == nil || execErr == nil {
+		return auth, false, nil
+	}
+	if isRequestScopedError(execErr) || isRequestStopError(execErr) || isRequestTerminatedError(execErr) || isAntigravityTerminalPolicyStopError(auth.Provider, execErr) || isInvalidGrantError(execErr) || !isUnauthorizedError(execErr) {
+		return auth, false, nil
+	}
+	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.requestScopedErrorConfig(ctx)); ruleMatched {
+		return auth, false, nil
+	}
+	if isAlternateTokenUnauthorizedError(execErr) || isUnclassifiedUnauthorizedError(execErr) || isTerminalUnauthorizedError(execErr) {
+		return auth, false, nil
+	}
+	current, okCurrent := m.GetByID(auth.ID)
+	if !okCurrent || current == nil {
+		return nil, false, verifyCredentialRemovedError()
+	}
+	if current.RegistrationEpoch != regEpoch || current.CredentialVersion != credVersion {
+		return current, false, verifyCredentialSupersededError()
+	}
+	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders)
+	if alreadyTried || !authHasRefreshCredential(auth) || hasUnauthorizedAuthFailure(auth) {
+		if failedToken != "" {
+			m.markRejectedAccessToken(auth.ID, failedToken)
+		}
+		return auth, false, nil
+	}
+	log.Debugf("unauthorized response for %s (%s) during verification, refreshing credentials before retry", auth.Provider, auth.ID)
+	refreshed, errRefresh := m.refreshAuthForRequestAtVersion(ctx, auth.ID, failedToken, regEpoch, credVersion)
+	if errors.Is(errRefresh, errVerifyCredentialRemoved) {
+		return nil, false, verifyCredentialRemovedError()
+	}
+	if errors.Is(errRefresh, errVerifyCredentialSuperseded) {
+		latest, _ := m.GetByID(auth.ID)
+		return latest, false, verifyCredentialSupersededError()
+	}
+	if errRefresh != nil || refreshed == nil {
+		log.Debugf("credential refresh during verification failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
+		latest, okLatest := m.GetByID(auth.ID)
+		if !okLatest || latest == nil {
+			return nil, false, verifyCredentialRemovedError()
+		}
+		if latest.RegistrationEpoch != regEpoch || latest.CredentialVersion != credVersion {
+			return latest, false, verifyCredentialSupersededError()
+		}
+		return auth, false, nil
+	}
+	if failedToken != "" && authAccessTokenForRequest(ctx, refreshed, clientHeaders) == failedToken && (refreshed.RejectedAccessToken == failedToken || refreshed.RejectedSIWCAccessToken == failedToken) {
+		return auth, false, nil
+	}
+	return refreshed, true, nil
+}
+
+func (m *Manager) recordVerifyFailure(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64, err error) {
+	rerr := resultErrorFromError(err)
+	if rerr != nil {
+		rerr.Message = sanitizeRenewalMessage(rerr.Message)
+	}
+	result := Result{
+		AuthID:            auth.ID,
+		Provider:          provider,
+		Model:             stateModel,
+		RouteModel:        routeModel,
+		Success:           false,
+		Error:             rerr,
+		RetryAfter:        retryAfterFromError(err),
+		CredentialScope:   isCredentialScopedError(err),
+		Options:           opts,
+		AccessToken:       accessToken,
+		RefreshToken:      authRefreshToken(auth),
+		CredentialVersion: credVersion,
+		RegistrationEpoch: regEpoch,
+		ExecutionSeq:      executionSeq,
+	}
+	m.ApplyRequestScopedErrorResult(execCtx, auth, err, &result)
+	m.MarkResult(execCtx, result)
+}
+
+func (m *Manager) completeVerifyInferenceSuccess(execCtx context.Context, auth *Auth, provider, stateModel, routeModel string, opts cliproxyexecutor.Options, accessToken string, credVersion, regEpoch, executionSeq uint64) (*Auth, error) {
+	appliedVerification := m.markResult(execCtx, Result{
+		AuthID:            auth.ID,
+		Provider:          provider,
+		Model:             stateModel,
+		RouteModel:        routeModel,
+		Success:           true,
+		CompletedResponse: true,
+		OperatorVerify:    true,
+		Options:           opts,
+		AccessToken:       accessToken,
+		RefreshToken:      authRefreshToken(auth),
+		CredentialVersion: credVersion,
+		RegistrationEpoch: regEpoch,
+		ExecutionSeq:      executionSeq,
+	})
+	updated, okUpdated := m.GetByID(auth.ID)
+	if !okUpdated || updated == nil {
+		return nil, verifyCredentialRemovedError()
+	}
+	if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch {
+		return updated, verifyCredentialSupersededError()
+	}
+	if !appliedVerification || !updated.InferenceVerified {
+		return updated, &Error{
+			Code:       "verification_not_applied",
+			Message:    "upstream completed the verification request, but the credential is still cooling down or disabled; it was not marked verified",
+			HTTPStatus: http.StatusConflict,
+		}
+	}
+	return updated, nil
+}
+
 // VerifyInference performs an operator-triggered, account-pinned inference verification
 // using an isolated session and minimal non-user prompt/token budget. It never falls back
 // to another credential and requires a completed response before marking InferenceVerified.
@@ -3322,21 +4607,20 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, &Error{Code: "sign_in_required", Message: "credential requires sign-in before inference verification", HTTPStatus: http.StatusConflict}
 	}
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	executorKey := executorKeyFromAuth(auth)
+	if executorKey == "" {
+		executorKey = provider
+	}
 	m.mu.RLock()
-	executor := m.executors[provider]
+	executor, okExec := m.executorLocked(executorKey)
 	m.mu.RUnlock()
-	if executor == nil {
+	if !okExec || executor == nil {
 		return auth, &Error{Code: "executor_not_found", Message: "executor not registered for provider", HTTPStatus: http.StatusBadRequest}
 	}
-	executor = executorForAuth(executor, auth)
 
-	routeModel := strings.TrimSpace(model)
-	if routeModel == "" {
-		if models := registry.GetGlobalRegistry().GetModelsForClient(auth.ID); len(models) > 0 && models[0] != nil && strings.TrimSpace(models[0].ID) != "" {
-			routeModel = strings.TrimSpace(models[0].ID)
-		} else {
-			routeModel = "gpt-5"
-		}
+	routeModel, errModel := resolveVerifyInferenceRouteModel(auth, provider, model)
+	if errModel != nil {
+		return auth, errModel
 	}
 	verifyModel := routeModel
 	if candidates, _, _, _ := m.executionModelCandidatesWithAlias(auth, routeModel); len(candidates) > 0 && strings.TrimSpace(candidates[0]) != "" {
@@ -3348,9 +4632,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 	}
 
 	sessionID := fmt.Sprintf("verify-%s-%d", auth.ID, time.Now().UTC().UnixNano())
-	// Codex upstreams reject integer max_output_tokens below 16, so the minimal
-	// verification budget must sit at that floor.
-	payload := []byte(fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"ping"}]}],"max_output_tokens":16,"store":false}`, verifyModel))
+	payload := buildVerifyInferencePayload(provider, verifyModel)
 	req := cliproxyexecutor.Request{
 		Model:   verifyModel,
 		Payload: payload,
@@ -3364,165 +4646,295 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		Metadata:        map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: sessionID},
 	}
 
-	execCtx := m.newUpstreamAttemptContext(ctx)
-	execCtx = syncMetadataSessionToContext(execCtx, opts.Metadata)
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if errCtx := baseCtx.Err(); errCtx != nil {
+		return auth, errCtx
+	}
+	baseCtx = m.WithAuthTransport(baseCtx, auth)
+	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
 	executionSeq := m.nextExecutionSeq()
+
+	baseExecutor := executor
 	accessToken := authAccessTokenForRequest(execCtx, auth, opts.Headers)
 	credVersion := auth.CredentialVersion
 	regEpoch := auth.RegistrationEpoch
+	didRefreshOnUnauthorized := false
 
-	streamRes, errStream := executor.ExecuteStream(execCtx, auth, req, opts)
-	if errStream != nil {
-		rerr := resultErrorFromError(errStream)
-		if rerr != nil && rerr.HTTPStatus == http.StatusNotImplemented {
-			opts.Stream = false
-			resp, errExec := executor.Execute(execCtx, auth, req, opts)
-			rerrExec := resultErrorFromError(errExec)
-			if rerrExec != nil {
-				rerrExec.Message = sanitizeRenewalMessage(rerrExec.Message)
+	for {
+		preparedAuth, errPrepare := m.prepareRequestAuthAtVersion(execCtx, baseExecutor, auth, regEpoch, credVersion)
+		if errPrepare == nil {
+			if preparedAuth != nil {
+				if preparedAuth.RegistrationEpoch != regEpoch {
+					return preparedAuth, verifyCredentialSupersededError()
+				}
+				auth = preparedAuth
+				accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+				credVersion = auth.CredentialVersion
+				regEpoch = auth.RegistrationEpoch
 			}
-			if errExec != nil {
-				m.MarkResult(execCtx, Result{
-					AuthID:            auth.ID,
-					Provider:          provider,
-					Model:             stateModel,
-					RouteModel:        routeModel,
-					Success:           false,
-					Error:             rerrExec,
-					RetryAfter:        retryAfterFromError(errExec),
-					CredentialScope:   isCredentialScopedError(errExec),
-					Options:           opts,
-					AccessToken:       accessToken,
-					RefreshToken:      authRefreshToken(auth),
-					CredentialVersion: credVersion,
-					RegistrationEpoch: regEpoch,
-					ExecutionSeq:      executionSeq,
-				})
-				updated, _ := m.GetByID(auth.ID)
-				return updated, errExec
-			}
-			if resp.Incomplete || !isCompletedExecutionPayload(resp.Payload) {
-				incompleteErr := &Error{Code: "incomplete_response", Message: "verification response did not complete", HTTPStatus: http.StatusBadGateway}
-				updated, _ := m.GetByID(auth.ID)
-				return updated, incompleteErr
-			}
-			m.MarkResult(execCtx, Result{
-				AuthID:            auth.ID,
-				Provider:          provider,
-				Model:             stateModel,
-				RouteModel:        routeModel,
-				Success:           true,
-				CompletedResponse: true,
-				Options:           opts,
-				AccessToken:       accessToken,
-				RefreshToken:      authRefreshToken(auth),
-				CredentialVersion: credVersion,
-				RegistrationEpoch: regEpoch,
-				ExecutionSeq:      executionSeq,
-			})
-			updated, okUpdated := m.GetByID(auth.ID)
-			if !okUpdated || updated == nil {
-				return nil, &Error{Code: "auth_not_found", Message: "credential was removed during verification", HTTPStatus: http.StatusConflict}
-			}
-			if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch || !updated.InferenceVerified {
-				return updated, &Error{Code: "credential_superseded", Message: "credential was replaced during verification; re-run verification for the new credential", HTTPStatus: http.StatusConflict}
-			}
-			return updated, nil
+			break
 		}
-		if rerr != nil {
-			rerr.Message = sanitizeRenewalMessage(rerr.Message)
+		if errors.Is(errPrepare, errVerifyCredentialRemoved) {
+			return nil, verifyCredentialRemovedError()
 		}
-		m.MarkResult(execCtx, Result{
-			AuthID:            auth.ID,
-			Provider:          provider,
-			Model:             stateModel,
-			RouteModel:        routeModel,
-			Success:           false,
-			Error:             rerr,
-			RetryAfter:        retryAfterFromError(errStream),
-			CredentialScope:   isCredentialScopedError(errStream),
-			Options:           opts,
-			AccessToken:       accessToken,
-			RefreshToken:      authRefreshToken(auth),
-			CredentialVersion: credVersion,
-			RegistrationEpoch: regEpoch,
-			ExecutionSeq:      executionSeq,
-		})
+		if errors.Is(errPrepare, errVerifyCredentialSuperseded) {
+			latest, _ := m.GetByID(auth.ID)
+			return latest, verifyCredentialSupersededError()
+		}
+		if preparedAuth != nil && preparedAuth.RegistrationEpoch == regEpoch {
+			auth = preparedAuth
+			accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+			credVersion = auth.CredentialVersion
+			regEpoch = auth.RegistrationEpoch
+		}
+		if errCancel := verifyCancellationError(execCtx, auth, errPrepare); errCancel != nil {
+			updated, _ := m.GetByID(auth.ID)
+			return updated, errCancel
+		}
+		if accessToken != "" {
+			refreshed, okRefresh, errSuperseded := m.tryRefreshVerifyAuthAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, errPrepare, didRefreshOnUnauthorized, opts.Headers, credVersion, regEpoch)
+			if errSuperseded != nil {
+				return refreshed, errSuperseded
+			}
+			if okRefresh {
+				auth = refreshed
+				didRefreshOnUnauthorized = true
+				execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
+				executionSeq = m.nextExecutionSeq()
+				accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+				credVersion = auth.CredentialVersion
+				regEpoch = auth.RegistrationEpoch
+				continue
+			}
+		}
+		if errCancel := verifyCancellationError(execCtx, auth, errPrepare); errCancel != nil {
+			updated, _ := m.GetByID(auth.ID)
+			return updated, errCancel
+		}
+		m.recordVerifyFailure(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq, errPrepare)
 		updated, _ := m.GetByID(auth.ID)
-		return updated, errStream
+		return updated, errPrepare
+	}
+	executor = executorForAuth(baseExecutor, auth)
+
+	var activeVerifyAuth atomic.Pointer[Auth]
+	activeVerifyAuth.Store(auth)
+	syncVerifyAuth := func() {
+		if currentAuth := activeVerifyAuth.Load(); currentAuth != nil && currentAuth != auth {
+			auth = currentAuth
+			accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+			credVersion = auth.CredentialVersion
+			regEpoch = auth.RegistrationEpoch
+		}
+	}
+	verifyRefreshCtx := func(base context.Context) context.Context {
+		return m.withExecutionAuthRefresh(base, executionAuthRefreshOptions{
+			expectedEpoch:   regEpoch,
+			expectedVersion: &credVersion,
+			onAuthUpdated: func(updated *Auth) {
+				if updated != nil {
+					activeVerifyAuth.Store(updated.Clone())
+				}
+			},
+		})
 	}
 
-	var sawCompleted bool
-	var sawIncomplete bool
-	var chunkErr error
-	if streamRes != nil && streamRes.Chunks != nil {
-		for chunk := range streamRes.Chunks {
-			if chunk.Err != nil && chunkErr == nil {
-				chunkErr = chunk.Err
+	for {
+		activeVerifyAuth.Store(auth)
+		streamRes, errStream := executor.ExecuteStream(verifyRefreshCtx(execCtx), auth, req, opts)
+		syncVerifyAuth()
+		if errStream != nil {
+			if errors.Is(errStream, errVerifyCredentialRemoved) {
+				return nil, verifyCredentialRemovedError()
 			}
-			if chunk.Incomplete {
-				sawIncomplete = true
+			if errors.Is(errStream, errVerifyCredentialSuperseded) {
+				latest, _ := m.GetByID(auth.ID)
+				return latest, verifyCredentialSupersededError()
 			}
-			if len(chunk.Payload) > 0 {
-				comp, incomp := streamPayloadCompletionFlags(chunk.Payload)
-				if comp {
-					sawCompleted = true
+			if errCancel := verifyCancellationError(execCtx, auth, errStream); errCancel != nil {
+				updated, _ := m.GetByID(auth.ID)
+				return updated, errCancel
+			}
+			rerr := resultErrorFromError(errStream)
+			if rerr != nil && rerr.HTTPStatus == http.StatusNotImplemented {
+				opts.Stream = false
+				for {
+					activeVerifyAuth.Store(auth)
+					resp, errExec := executor.Execute(verifyRefreshCtx(execCtx), auth, req, opts)
+					syncVerifyAuth()
+					if errExec != nil {
+						if errors.Is(errExec, errVerifyCredentialRemoved) {
+							return nil, verifyCredentialRemovedError()
+						}
+						if errors.Is(errExec, errVerifyCredentialSuperseded) {
+							latest, _ := m.GetByID(auth.ID)
+							return latest, verifyCredentialSupersededError()
+						}
+						if errCancel := verifyCancellationError(execCtx, auth, errExec); errCancel != nil {
+							updated, _ := m.GetByID(auth.ID)
+							return updated, errCancel
+						}
+						refreshed, okRefresh, errSuperseded := m.tryRefreshVerifyAuthAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, errExec, didRefreshOnUnauthorized, opts.Headers, credVersion, regEpoch)
+						if errSuperseded != nil {
+							return refreshed, errSuperseded
+						}
+						if okRefresh {
+							auth = refreshed
+							executor = executorForAuth(baseExecutor, auth)
+							didRefreshOnUnauthorized = true
+							execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
+							executionSeq = m.nextExecutionSeq()
+							accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+							credVersion = auth.CredentialVersion
+							regEpoch = auth.RegistrationEpoch
+							continue
+						}
+						if errCancel := verifyCancellationError(execCtx, auth, errExec); errCancel != nil {
+							updated, _ := m.GetByID(auth.ID)
+							return updated, errCancel
+						}
+						m.recordVerifyFailure(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq, errExec)
+						updated, _ := m.GetByID(auth.ID)
+						return updated, errExec
+					}
+					if errCancel := verifyCancellationError(execCtx, auth, nil); errCancel != nil {
+						updated, _ := m.GetByID(auth.ID)
+						return updated, errCancel
+					}
+					if resp.Incomplete || !isCompletedExecutionPayload(resp.Payload) {
+						incompleteErr := &Error{Code: "incomplete_response", Message: "verification response did not complete", HTTPStatus: http.StatusBadGateway}
+						updated, _ := m.GetByID(auth.ID)
+						return updated, incompleteErr
+					}
+					return m.completeVerifyInferenceSuccess(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq)
 				}
-				if incomp {
-					sawIncomplete = true
+			}
+			refreshed, okRefresh, errSuperseded := m.tryRefreshVerifyAuthAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, errStream, didRefreshOnUnauthorized, opts.Headers, credVersion, regEpoch)
+			if errSuperseded != nil {
+				return refreshed, errSuperseded
+			}
+			if okRefresh {
+				auth = refreshed
+				executor = executorForAuth(baseExecutor, auth)
+				didRefreshOnUnauthorized = true
+				execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
+				executionSeq = m.nextExecutionSeq()
+				accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+				credVersion = auth.CredentialVersion
+				regEpoch = auth.RegistrationEpoch
+				continue
+			}
+			if errCancel := verifyCancellationError(execCtx, auth, errStream); errCancel != nil {
+				updated, _ := m.GetByID(auth.ID)
+				return updated, errCancel
+			}
+			m.recordVerifyFailure(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq, errStream)
+			updated, _ := m.GetByID(auth.ID)
+			return updated, errStream
+		}
+
+		var sawCompleted bool
+		var sawIncomplete bool
+		var chunkErr error
+		if streamRes != nil && streamRes.Chunks != nil {
+		streamDrain:
+			for {
+				select {
+				case <-execCtx.Done():
+					discardStreamChunks(streamRes.Chunks)
+					updated, _ := m.GetByID(auth.ID)
+					return updated, execCtx.Err()
+				case chunk, okChunk := <-streamRes.Chunks:
+					if !okChunk {
+						break streamDrain
+					}
+					if chunk.Err != nil && chunkErr == nil {
+						chunkErr = chunk.Err
+					}
+					if chunk.Incomplete {
+						sawIncomplete = true
+					}
+					if len(chunk.Payload) > 0 {
+						comp, incomp := streamPayloadCompletionFlags(chunk.Payload)
+						if comp {
+							sawCompleted = true
+						}
+						if incomp {
+							sawIncomplete = true
+						}
+					}
 				}
 			}
 		}
-	}
-	if chunkErr != nil {
-		rerrChunk := resultErrorFromError(chunkErr)
-		if rerrChunk != nil {
-			rerrChunk.Message = sanitizeRenewalMessage(rerrChunk.Message)
+		if errCancel := verifyCancellationError(execCtx, auth, chunkErr); errCancel != nil {
+			updated, _ := m.GetByID(auth.ID)
+			return updated, errCancel
 		}
-		m.MarkResult(execCtx, Result{
-			AuthID:            auth.ID,
-			Provider:          provider,
-			Model:             stateModel,
-			RouteModel:        routeModel,
-			Success:           false,
-			Error:             rerrChunk,
-			RetryAfter:        retryAfterFromError(chunkErr),
-			CredentialScope:   isCredentialScopedError(chunkErr),
-			Options:           opts,
-			AccessToken:       accessToken,
-			RefreshToken:      authRefreshToken(auth),
-			CredentialVersion: credVersion,
-			RegistrationEpoch: regEpoch,
-			ExecutionSeq:      executionSeq,
-		})
-		updated, _ := m.GetByID(auth.ID)
-		return updated, chunkErr
+		if chunkErr != nil {
+			if !sawCompleted {
+				refreshed, okRefresh, errSuperseded := m.tryRefreshVerifyAuthAfterUnauthorized(newUpstreamAttemptContext(execCtx), auth, chunkErr, didRefreshOnUnauthorized, opts.Headers, credVersion, regEpoch)
+				if errSuperseded != nil {
+					return refreshed, errSuperseded
+				}
+				if okRefresh {
+					auth = refreshed
+					executor = executorForAuth(baseExecutor, auth)
+					didRefreshOnUnauthorized = true
+					execCtx = syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)
+					executionSeq = m.nextExecutionSeq()
+					accessToken = authAccessTokenForRequest(execCtx, auth, opts.Headers)
+					credVersion = auth.CredentialVersion
+					regEpoch = auth.RegistrationEpoch
+					continue
+				}
+				if errCancel := verifyCancellationError(execCtx, auth, chunkErr); errCancel != nil {
+					updated, _ := m.GetByID(auth.ID)
+					return updated, errCancel
+				}
+			}
+			m.recordVerifyFailure(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq, chunkErr)
+			updated, _ := m.GetByID(auth.ID)
+			return updated, chunkErr
+		}
+		if !sawCompleted || sawIncomplete {
+			incompleteErr := &Error{Code: "incomplete_response", Message: "verification stream ended without a completed response", HTTPStatus: http.StatusBadGateway}
+			updated, _ := m.GetByID(auth.ID)
+			return updated, incompleteErr
+		}
+		return m.completeVerifyInferenceSuccess(execCtx, auth, provider, stateModel, routeModel, opts, accessToken, credVersion, regEpoch, executionSeq)
 	}
-	if !sawCompleted || sawIncomplete {
-		incompleteErr := &Error{Code: "incomplete_response", Message: "verification stream ended without a completed response", HTTPStatus: http.StatusBadGateway}
-		updated, _ := m.GetByID(auth.ID)
-		return updated, incompleteErr
+}
+
+func isCrossAccountFailoverAttempt(pickMeta map[string]any, attempted, refused map[string]struct{}, priorAttempted *requestAuthIDSet, authID string) bool {
+	if pickMeta != nil {
+		if flag, ok := pickMeta[cliproxyexecutor.CrossAccountFailoverMetadataKey].(bool); ok && flag {
+			return true
+		}
 	}
-	m.MarkResult(execCtx, Result{
-		AuthID:            auth.ID,
-		Provider:          provider,
-		Model:             stateModel,
-		RouteModel:        routeModel,
-		Success:           true,
-		CompletedResponse: true,
-		Options:           opts,
-		AccessToken:       accessToken,
-		RefreshToken:      authRefreshToken(auth),
-		CredentialVersion: credVersion,
-		RegistrationEpoch: regEpoch,
-		ExecutionSeq:      executionSeq,
-	})
-	updated, okUpdated := m.GetByID(auth.ID)
-	if !okUpdated || updated == nil {
-		return nil, &Error{Code: "auth_not_found", Message: "credential was removed during verification", HTTPStatus: http.StatusConflict}
+	if priorAttempted.hasOtherThan(authID) {
+		return true
 	}
-	if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch || !updated.InferenceVerified {
-		return updated, &Error{Code: "credential_superseded", Message: "credential was replaced during verification; re-run verification for the new credential", HTTPStatus: http.StatusConflict}
+	for id := range attempted {
+		if id != "" && id != authID {
+			return true
+		}
 	}
-	return updated, nil
+	for id := range refused {
+		if id != "" && id != authID {
+			return true
+		}
+	}
+	return false
+}
+
+func setCrossAccountFailoverMetadata(meta map[string]any) map[string]any {
+	cloned := make(map[string]any, len(meta)+1)
+	for k, v := range meta {
+		cloned[k] = v
+	}
+	cloned[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+	return cloned
 }
