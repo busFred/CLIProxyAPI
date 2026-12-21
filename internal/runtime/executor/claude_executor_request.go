@@ -719,11 +719,41 @@ func claudeThinkingDisplaySet(body []byte) bool {
 // streaming and non-streaming paths previously disagreed and streaming silently
 // dropped the beta, turning every fast request into a 400.
 func claudeRequestUsesFastMode(body []byte, requested map[string]bool) bool {
+	if !claudeModelSupportsFastMode(ojson.GetBytesNoCopy(body, "model").String()) {
+		return false
+	}
 	if requested[claudeFastModeBeta] {
 		return true
 	}
 	speed := ojson.GetBytesNoCopy(body, "speed")
 	return speed.Type == ojson.String && strings.EqualFold(strings.TrimSpace(speed.String()), "fast")
+}
+
+// claudeModelSupportsFastMode reports false for models that Anthropic's first-party
+// API rejects fast mode on. Opus 5.6 has fast mode only on Google Cloud and Sonnet
+// 5.6 has none (https://platform.claude.com/docs/en/build-with-claude/fast-mode);
+// every other model keeps the existing body-driven behavior.
+func claudeModelSupportsFastMode(model string) bool {
+	return !isClaudeOpus56Model(model) && !isClaudeSonnet56Model(model)
+}
+
+// stripClaudeUnsupportedFastModeDoc removes speed from bodies routed to a model
+// without first-party fast mode, such as a Responses service_tier "priority"
+// translated to speed "fast". It runs before user payload rules, which stay the
+// final semantic barrier.
+func stripClaudeUnsupportedFastModeDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	model := doc.Get("model").String()
+	if claudeModelSupportsFastMode(model) || !doc.Get("speed").Exists() {
+		return false
+	}
+	if doc.Delete("speed") != nil {
+		return false
+	}
+	log.WithField("model", model).Debug("claude executor: dropped speed, model has no first-party fast mode")
+	return true
 }
 
 // claudeCountTokensBetas is the fixed profile Claude Code 2.1.220 sends to
@@ -1801,6 +1831,14 @@ func applyClaudeHeadersWithDeviceProfile(
 		// mode (cloaked, caller-owned, and confirmed passthrough alike).
 		if ojson.GetBytesNoCopy(body, "thinking.block_binding").Exists() {
 			baseBetas = withClaudeBetaAppended(baseBetas, claudeThinkingBindingBeta)
+		}
+		// Models without first-party fast mode reject its beta, including one
+		// the caller declared or a thread restored.
+		if bodyModel := ojson.GetBytesNoCopy(body, "model").String(); !claudeModelSupportsFastMode(bodyModel) {
+			if claudeRequestedBetas(baseBetas, nil)[claudeFastModeBeta] {
+				log.WithField("model", bodyModel).Debug("claude executor: dropped fast-mode beta, model has no first-party fast mode")
+				baseBetas = withoutClaudeBeta(baseBetas, claudeFastModeBeta)
+			}
 		}
 		// Operator overrides get the last word over the derived and caller betas:
 		// strip filters without re-sorting, append adds missing names at the end.

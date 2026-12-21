@@ -456,6 +456,9 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, inputItems []ojson.Resu
 		if !hasThinkingConfig(config) && fromFormat != providerFormat {
 			config = extractThinkingConfigDoc(doc, docValid, fromFormat)
 		}
+		if !hasThinkingConfig(config) && claudeBetweenToolsMeansOffDoc(doc, docValid, providerFormat, modelInfo) {
+			config = ThinkingConfig{Mode: ModeNone, Budget: 0}
+		}
 		if hasThinkingConfig(config) {
 			log.WithFields(log.Fields{
 				"provider": providerKey,
@@ -937,6 +940,19 @@ func reasoningEffortFromConfig(config ThinkingConfig) string {
 	default:
 		return ""
 	}
+}
+
+// claudeBetweenToolsMeansOffDoc reports a Claude body whose thinking.type is
+// "between_tools" on a model that cannot turn thinking off (zero_allowed false,
+// for example claude-opus-5-6 and claude-sonnet-5-6, which reject it with 400).
+// The request is then treated as thinking off, which validation maps to the
+// lowest supported level. Models that accept between_tools (claude-sonnet-5-5)
+// or "disabled" keep the body unchanged.
+func claudeBetweenToolsMeansOffDoc(doc *ojson.Doc, docValid bool, providerFormat string, modelInfo *registry.ModelInfo) bool {
+	if providerFormat != "claude" || !docValid || modelInfo == nil || modelInfo.Thinking == nil || modelInfo.Thinking.ZeroAllowed {
+		return false
+	}
+	return doc.Get("thinking.type").String() == "between_tools"
 }
 
 func extractClaudeConfig(body []byte) ThinkingConfig {
