@@ -862,26 +862,25 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 
 	cases := []struct {
 		name           string
-		wantErrorFrame bool
+		wantRetryAfter string
 		closeFn        func(w *responsesWebsocketWriter) (bool, error)
 	}{
 		{
 			name:           "closeWithPayloadAndCloseFrame",
-			wantErrorFrame: true,
+			wantRetryAfter: "347", // The low-level writer sends this prebuilt fixture verbatim.
 			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
 				return w.closeWithPayloadAndCloseFrame([]byte(issue8663OverloadWSFrame), websocket.CloseTryAgainLater, "overloaded")
 			},
 		},
 		{
-			name:           "closeWithCloseFrame",
-			wantErrorFrame: false,
+			name: "closeWithCloseFrame",
 			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
 				return w.closeWithCloseFrame(websocket.CloseTryAgainLater, "server is overloaded")
 			},
 		},
 		{
 			name:           "closeForUpstreamDisconnect",
-			wantErrorFrame: true,
+			wantRetryAfter: "60", // The disconnect handler applies the Responses retry cap.
 			closeFn: func(w *responsesWebsocketWriter) (bool, error) {
 				disconnectErr := issue8663StatusError{
 					status: http.StatusBadGateway,
@@ -985,7 +984,7 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 				t.Fatalf("first frame type = %q, want response.created", got)
 			}
 
-			if tc.wantErrorFrame {
+			if tc.wantRetryAfter != "" {
 				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				msgType, errFrame, errRead := conn.ReadMessage()
 				if errRead != nil {
@@ -1000,8 +999,8 @@ func TestResponsesWebsocketTerminalCloseWaitsForActiveDataWrite(t *testing.T) {
 				if got := ojson.GetBytesNoCopy(errFrame, "error.code").String(); got != "server_is_overloaded" {
 					t.Fatalf("error frame error.code = %q, want server_is_overloaded; frame=%s", got, errFrame)
 				}
-				if got := extractRetryAfterHeader(errFrame); got != "347" {
-					t.Fatalf("error frame Retry-After = %q, want 347; frame=%s", got, errFrame)
+				if got := extractRetryAfterHeader(errFrame); got != tc.wantRetryAfter {
+					t.Fatalf("error frame Retry-After = %q, want %s; frame=%s", got, tc.wantRetryAfter, errFrame)
 				}
 			}
 
@@ -2045,12 +2044,9 @@ func TestResponsesWebsocketDisconnectUsesPostBeforeAuthInterceptorHeadersForPool
 	}
 	// Because the pre-auth interceptor rewrote User-Agent to codex_cli_rs/0.100.0,
 	// auth-8789-ua-b's expired outer token makes it ineligible. Disconnect handling
-	// must therefore preserve Retry-After instead of suppressing it as if auth-b
-	// were healthy.
-	retryAfterStr := extractRetryAfterHeader(errFrame)
-	retryAfterSec, errConv := strconv.Atoi(retryAfterStr)
-	if errConv != nil || retryAfterSec < 340 || retryAfterSec > 347 {
-		t.Fatalf("errFrame Retry-After = %q, want preserved ~347s because intercepted User-Agent makes SIWC sibling ineligible; frame=%s", retryAfterStr, errFrame)
+	// must therefore preserve Retry-After, subject to the fork's 60 s cap.
+	if got := extractRetryAfterHeader(errFrame); got != "60" {
+		t.Fatalf("errFrame Retry-After = %q, want 60 because the sibling is ineligible; frame=%s", got, errFrame)
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -2321,7 +2317,7 @@ func TestBuildResponsesWebsocketErrorPayloadNestedRetryAfterEdgeCases(t *testing
 		}
 	})
 
-	t.Run("leaves untrusted nested error.headers intact", func(t *testing.T) {
+	t.Run("caps untrusted nested retry headers with the top-level delays", func(t *testing.T) {
 		payload, errBuild := buildResponsesWebsocketErrorPayload(&interfaces.ErrorMessage{
 			StatusCode: http.StatusBadGateway,
 			Error: issue8663StatusError{
@@ -2332,11 +2328,13 @@ func TestBuildResponsesWebsocketErrorPayloadNestedRetryAfterEdgeCases(t *testing
 		if errBuild != nil {
 			t.Fatalf("buildResponsesWebsocketErrorPayload() error = %v", errBuild)
 		}
-		if got := ojson.GetBytesNoCopy(payload, "error.headers.retry-after").String(); got != "344" {
-			t.Fatalf("untrusted error.headers.retry-after = %q, want 344; payload=%s", got, payload)
-		}
-		if got := ojson.GetBytesNoCopy(payload, "error.headers.retry-after-ms").String(); got != "344000" {
-			t.Fatalf("untrusted error.headers.retry-after-ms = %q, want 344000; payload=%s", got, payload)
+		for _, path := range []string{"headers", "error.headers"} {
+			if got := ojson.GetBytesNoCopy(payload, path+".retry-after").String(); got != "60" {
+				t.Fatalf("%s.retry-after = %q, want 60; payload=%s", path, got, payload)
+			}
+			if got := ojson.GetBytesNoCopy(payload, path+".retry-after-ms").String(); got != "60000" {
+				t.Fatalf("%s.retry-after-ms = %q, want 60000; payload=%s", path, got, payload)
+			}
 		}
 	})
 }
