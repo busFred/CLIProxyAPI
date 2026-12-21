@@ -160,7 +160,8 @@ type ThinkingSupport struct {
 	// DynamicAllowed indicates whether -1 is a valid value (dynamic thinking budget).
 	DynamicAllowed bool `json:"dynamic_allowed,omitempty" yaml:"dynamic-allowed,omitempty"`
 	// DisableType is the Claude thinking.type sent when thinking is turned off.
-	// Empty means "disabled"; claude-sonnet-5-5 needs "between_tools".
+	// Empty means "disabled"; claude-sonnet-5-5 needs "between_tools". Claude
+	// Opus 5.6 and Sonnet 5.6 reject every off value and set ZeroAllowed false.
 	DisableType string `json:"disable_type,omitempty" yaml:"disable-type,omitempty"`
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.

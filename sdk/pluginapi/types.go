@@ -277,6 +277,8 @@ type ThinkingSupport struct {
 	DynamicAllowed bool
 	// DisableType is the Claude thinking.type that turns thinking off for this
 	// model. Empty means "disabled"; claude-sonnet-5-5 needs "between_tools".
+	// Claude Opus 5.6 and Sonnet 5.6 reject every off value, so they use
+	// ZeroAllowed false instead.
 	DisableType string
 	// Levels lists supported named reasoning levels.
 	Levels []string
