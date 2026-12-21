@@ -119,9 +119,8 @@ func buildClaudeTokenModeRateLimitBody(model, upstreamMessage string, seconds in
 	}{Message: text}})
 }
 
-// claudeResetSuffix matches the " (reset after <duration>)" that upstream appends
-// to model-cooldown 429 messages.
-var claudeResetSuffix = regexp.MustCompile(` \(reset after [0-9hms.µn ]+\)$`)
+// Strip both the current proxy countdown and the older reset wording.
+var claudeResetSuffix = regexp.MustCompile(`(?: \((?:reset|retry) after [0-9hms.µn ]+\))+$`)
 
 // trimClaudeResetSuffix drops upstream's cooldown suffix so the token-mode 503
 // body carries exactly one "reset after": the earliest recovery appended by

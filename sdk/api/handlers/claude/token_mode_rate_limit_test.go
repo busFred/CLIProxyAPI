@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 // Go equivalent of the T3 Code auto-resume regex.
@@ -201,6 +202,9 @@ func assertTokenModeResponse(t *testing.T, recorder *httptest.ResponseRecorder, 
 	if m == nil || !strings.HasPrefix(text, "[claude/claude-opus-5-5] [429]: ") {
 		t.Fatalf("message mismatch: %q", text)
 	}
+	if strings.Contains(text, "(retry after ") {
+		t.Fatalf("unexpected proxy countdown in token-mode message: %q", text)
+	}
 	if n := strings.Count(text, "(reset after "); n != 1 {
 		t.Fatalf("message carries %d reset-after texts, want exactly 1 (upstream's cooldown suffix must be trimmed): %q", n, text)
 	}
@@ -290,12 +294,15 @@ func TestWriteErrorResponse_TokenModeProxyCooldown(t *testing.T) {
 		t.Fatal("want cooldown error")
 	}
 
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = tokenModeRequest("claude-cli/2.1.312")
-	markClaudeMessagesRequest(c, "claude-opus-5-5")
-	(&ClaudeCodeAPIHandler{}).WriteErrorResponse(c, handlers.ExecutionErrorMessage(err))
-	assertTokenModeResponse(t, recorder, c)
+	for _, status := range []int{429, 529} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = tokenModeRequest("claude-cli/2.1.312")
+		markClaudeMessagesRequest(c, "claude-opus-5-5")
+		base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{CooldownStatusCode: status}, manager)
+		NewClaudeCodeAPIHandler(base).WriteErrorResponse(c, handlers.ExecutionErrorMessage(err))
+		assertTokenModeResponse(t, recorder, c)
+	}
 }
 
 func TestTokenModeRewriteKeepsRecordedStatus429(t *testing.T) {

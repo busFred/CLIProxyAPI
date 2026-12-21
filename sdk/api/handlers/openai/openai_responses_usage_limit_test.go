@@ -375,6 +375,7 @@ func newCoolingResponsesRouter(t *testing.T, model string) *gin.Engine {
 	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
 	router := gin.New()
 	router.POST("/v1/responses", h.Responses)
+	router.POST("/v1/responses/compact", h.Compact)
 	router.GET("/v1/responses", h.ResponsesWebsocket)
 	return router
 }
@@ -394,11 +395,14 @@ func assertCoolingResetsAt(t *testing.T, resetsAt int64, resetAtHeader string, b
 func TestResponsesRouteReportsRealCooldownAsUsageLimit(t *testing.T) {
 	const model = "codex-usage-limit-http-model"
 	router := newCoolingResponsesRouter(t, model)
-	for _, streaming := range []bool{false, true} {
-		t.Run("stream="+strconv.FormatBool(streaming), func(t *testing.T) {
+	for _, tc := range []struct {
+		path      string
+		streaming bool
+	}{{"/v1/responses", false}, {"/v1/responses", true}, {"/v1/responses/compact", false}} {
+		t.Run(tc.path+"/stream="+strconv.FormatBool(tc.streaming), func(t *testing.T) {
 			before := time.Now()
-			requestBody := `{"model":"` + model + `","input":"hi","stream":` + strconv.FormatBool(streaming) + `}`
-			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(requestBody))
+			requestBody := `{"model":"` + model + `","input":"hi","stream":` + strconv.FormatBool(tc.streaming) + `}`
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(requestBody))
 			request.Header.Set("Content-Type", "application/json")
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, request)
@@ -460,4 +464,48 @@ func TestResponsesWebsocketReportsRealCooldownAsUsageLimit(t *testing.T) {
 		t.Fatalf("Retry-After = %q, want the full cooldown: %s", lookup("Retry-After"), payload)
 	}
 	assertCoolingResetsAt(t, resetsAt, lookup(codexPrimaryResetAtHeader), before)
+}
+
+func TestResponsesCooldownStatusOverride(t *testing.T) {
+	setUsageLimitTestClock(t)
+	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{CooldownStatusCode: 529}, nil)
+	handler := NewOpenAIResponsesAPIHandler(base)
+	for _, tc := range []struct {
+		delay    time.Duration
+		status   int
+		wantType string
+	}{
+		{time.Minute, 529, "server_error"},
+		{time.Minute + time.Second, 429, "usage_limit_reached"},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+			StatusCode: http.StatusTooManyRequests,
+			Error:      coreauth.NewModelCooldownError("test", "codex", tc.delay),
+		})
+		if rec.Code != tc.status || ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.type").String() != tc.wantType {
+			t.Fatalf("delay %s: status %d, body %s", tc.delay, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestResponsesWebsocketPrebuiltTerminalRetryPolicy(t *testing.T) {
+	setUsageLimitTestClock(t)
+	cooldown := []byte(`{"type":"response.failed","response":{"error":{"code":"model_cooldown","reset_seconds":90}}}`)
+	frame, err := normalizeResponsesWebsocketTerminalErrorPayload(cooldown, responsesWebsocketErrorMessageFromPayload(cooldown))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reset, ok := codexUsageLimitReset(t, frame); !ok || reset != usageLimitTestNow.Unix()+90 || websocketHeaderLookup(frame)(codexPrimaryUsedPercentHeader) != "100" {
+		t.Fatalf("promoted cooldown frame: %s", frame)
+	}
+	overload := []byte(`{"type":"error","status":503,"headers":{"Retry-After":"300"},"error":{"headers":{"retry-after-ms":"300000","x-request-id":"req"}}}`)
+	frame, err = normalizeResponsesWebsocketTerminalErrorPayload(overload, responsesWebsocketErrorMessageFromPayload(overload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if websocketHeaderLookup(frame)("Retry-After") != "60" || ojson.GetBytesNoCopy(frame, "error.headers.retry-after-ms").String() != "60000" || ojson.GetBytesNoCopy(frame, "error.headers.x-request-id").String() != "req" {
+		t.Fatalf("uncapped retry or missing request ID: %s", frame)
+	}
 }

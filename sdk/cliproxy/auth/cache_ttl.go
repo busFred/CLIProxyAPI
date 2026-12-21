@@ -2,6 +2,7 @@ package auth
 
 import (
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -10,7 +11,8 @@ func requestCacheTTL(payload []byte) string {
 	if !ojson.ValidBytes(payload) {
 		return ""
 	}
-	root := ojson.ParseBytes(payload)
+	// Inspect large requests without copying them. Only literal TTLs may escape.
+	root := util.ParseGJSONBytesNoCopy(payload)
 	ttl := ""
 	check := func(block ojson.Result) {
 		cc := block.Get("cache_control")
@@ -18,11 +20,12 @@ func requestCacheTTL(payload []byte) string {
 			return
 		}
 		value := cc.Get("ttl")
-		if !value.Exists() {
+		switch {
+		case !value.Exists(), value.Type == ojson.String && value.String() == "5m":
 			ttl = "5m"
-		} else if value.Type == ojson.String && (value.String() == "5m" || value.String() == "1h") {
-			ttl = value.String()
-		} else {
+		case value.Type == ojson.String && value.String() == "1h":
+			ttl = "1h"
+		default:
 			ttl = ""
 		}
 	}

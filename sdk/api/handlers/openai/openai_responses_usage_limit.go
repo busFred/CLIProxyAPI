@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,7 +9,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
-	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 )
 
 // responsesLongRetryThreshold separates a short cooldown, which Responses
@@ -47,10 +46,17 @@ func adjustResponsesHTTPErrorResponse(msg *interfaces.ErrorMessage, body []byte,
 	if msg != nil {
 		err = msg.Error
 	}
-	return applyResponsesErrorPolicy(err, body, header)
+	var doc *ojson.Doc
+	if ojson.ValidBytes(body) {
+		doc = ojson.NewDoc(body)
+	}
+	if changed, errApply := applyResponsesErrorPolicyDoc(doc, handlers.IsCooldownError(err), header); errApply == nil && changed {
+		return doc.Bytes()
+	}
+	return body
 }
 
-// applyResponsesErrorPolicy rewrites a Responses error body ({"error":{...}})
+// applyResponsesErrorPolicyDoc rewrites a Responses error body ({"error":{...}})
 // and its headers:
 //   - a model cooldown longer than responsesLongRetryThreshold becomes
 //     usage_limit_reached with resets_at plus x-codex-primary-* headers;
@@ -58,29 +64,25 @@ func adjustResponsesHTTPErrorResponse(msg *interfaces.ErrorMessage, body []byte,
 //     x-codex-primary-* headers when they are missing;
 //   - any other Retry-After (and Retry-After-Ms) longer than the threshold is
 //     capped to it.
-func applyResponsesErrorPolicy(err error, body []byte, headers responsesErrorHeaders) []byte {
-	if headers == nil {
-		return body
-	}
+func applyResponsesErrorPolicyDoc(doc *ojson.Doc, cooldown bool, headers responsesErrorHeaders) (bool, error) {
 	now := responsesUsageLimitNow()
 	var errorNode ojson.Result
-	if len(body) > 0 && ojson.ValidBytes(body) {
-		errorNode = ojson.GetBytesNoCopy(body, "error")
+	if doc != nil {
+		errorNode = doc.Get("error")
 	}
 
-	if errorNode.IsObject() && isResponsesModelCooldown(err) {
+	if errorNode.IsObject() && cooldown {
 		if reset, ok := responsesCooldownReset(errorNode, headers, now); ok && reset > responsesLongRetryThreshold {
 			resetsAt := ceilUnixSeconds(now.Add(reset))
-			doc := ojson.NewDoc(body)
 			if errSet := doc.Set("error.type", responsesUsageLimitErrorType); errSet != nil {
-				return body
+				return false, errSet
 			}
 			if errSet := doc.Set("error.resets_at", resetsAt); errSet != nil {
-				return body
+				return false, errSet
 			}
 			headers.Set(codexPrimaryUsedPercentHeader, "100")
 			headers.Set(codexPrimaryResetAtHeader, strconv.FormatInt(resetsAt, 10))
-			return doc.Bytes()
+			return true, nil
 		}
 	}
 
@@ -94,7 +96,7 @@ func applyResponsesErrorPolicy(err error, body []byte, headers responsesErrorHea
 			}
 			headers.Set(codexPrimaryResetAtHeader, strconv.FormatInt(resetsAt, 10))
 		}
-		return body
+		return false, nil
 	}
 
 	if retryAfter, ok := parseResponsesRetryAfter(headers.Get("Retry-After"), now); ok && retryAfter > responsesLongRetryThreshold {
@@ -106,19 +108,7 @@ func applyResponsesErrorPolicy(err error, body []byte, headers responsesErrorHea
 	if millis, errParse := strconv.ParseInt(strings.TrimSpace(headers.Get("Retry-After-Ms")), 10, 64); errParse == nil && millis > maxMillis {
 		headers.Set("Retry-After-Ms", strconv.FormatInt(maxMillis, 10))
 	}
-	return body
-}
-
-func isResponsesModelCooldown(err error) bool {
-	if err == nil {
-		return false
-	}
-	var marker interface{ IsModelCooldown() bool }
-	if errors.As(err, &marker) && marker != nil && marker.IsModelCooldown() {
-		return true
-	}
-	var authErr *coreauth.Error
-	return errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "model_cooldown")
+	return false, nil
 }
 
 // responsesCooldownReset returns how long the cooldown lasts: the Retry-After
