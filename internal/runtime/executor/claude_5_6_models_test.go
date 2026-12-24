@@ -115,9 +115,9 @@ func TestClaude56PreservedThinkingDropsBoundBlocks(t *testing.T) {
 	}
 }
 
-// No refusal-fallback target is known for 5.6, so the cloak injects none even
-// with upstream.claude.server-side-fallback on.
-func TestApplyCloaking_Claude56NoServerSideFallback(t *testing.T) {
+// Since v8.1.37 upstream injects the opt-in Opus 4.8 refusal fallback for Opus
+// 5.6 as for Opus 5.5 (0a50e3490); Sonnet 5.6 has no fallback target.
+func TestApplyCloaking_Claude56ServerSideFallback(t *testing.T) {
 	cfg := &config.Config{
 		Claude: config.ClaudeConfig{ServerSideFallback: true},
 		ClaudeKey: []config.ClaudeKey{{
@@ -125,7 +125,11 @@ func TestApplyCloaking_Claude56NoServerSideFallback(t *testing.T) {
 		}},
 	}
 	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "sk-ant-oat-claude56-test"}}
-	for _, model := range []string{"claude-opus-5-6", "claude-opus-5-6[1m]", "claude-sonnet-5-6"} {
+	for model, want := range map[string]string{
+		"claude-opus-5-6":     `[{"model":"claude-opus-4-8"}]`,
+		"claude-opus-5-6[1m]": `[{"model":"claude-opus-4-8"}]`,
+		"claude-sonnet-5-6":   "",
+	} {
 		payload := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"test"}]}`)
 		body, cloaked, err := applyCloaking(context.Background(), cfg, auth, payload, "sk-ant-oat-claude56-test", false, true)
 		if err != nil {
@@ -134,8 +138,8 @@ func TestApplyCloaking_Claude56NoServerSideFallback(t *testing.T) {
 		if !cloaked {
 			t.Fatalf("%s: request was not cloaked", model)
 		}
-		if fallbacks := ojson.GetBytes(body, "fallbacks"); fallbacks.Exists() {
-			t.Fatalf("%s: unexpected fallbacks %s", model, fallbacks.Raw)
+		if got := ojson.GetBytes(body, "fallbacks").Raw; got != want {
+			t.Fatalf("%s: fallbacks %q, want %q", model, got, want)
 		}
 	}
 }
@@ -163,8 +167,9 @@ func TestClaudeExecutor_CloakedClaude56WireShape(t *testing.T) {
 			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}); err != nil {
 				t.Fatal(err)
 			}
-			if fallbacks := ojson.GetBytes(seenBody, "fallbacks"); fallbacks.Exists() {
-				t.Errorf("unexpected fallbacks %s", fallbacks.Raw)
+			wantFallback := model == "claude-opus-5-6"
+			if fallbacks := ojson.GetBytes(seenBody, "fallbacks"); fallbacks.Exists() != wantFallback {
+				t.Errorf("fallbacks %s, want present=%v", fallbacks.Raw, wantFallback)
 			}
 			if got := ojson.GetBytes(seenBody, "tool_choice.type").String(); got != "auto" {
 				t.Errorf("tool_choice.type = %q, want auto", got)
@@ -178,10 +183,11 @@ func TestClaudeExecutor_CloakedClaude56WireShape(t *testing.T) {
 					t.Errorf("missing %s beta: %s", beta, betas)
 				}
 			}
-			for _, beta := range []string{claudeServerSideFallbackBeta, claudeFastModeBeta} {
-				if strings.Contains(betas, beta) {
-					t.Errorf("unexpected %s beta: %s", beta, betas)
-				}
+			if strings.Contains(betas, claudeServerSideFallbackBeta) != wantFallback {
+				t.Errorf("%s beta present=%v, want %v: %s", claudeServerSideFallbackBeta, !wantFallback, wantFallback, betas)
+			}
+			if strings.Contains(betas, claudeFastModeBeta) {
+				t.Errorf("unexpected %s beta: %s", claudeFastModeBeta, betas)
 			}
 		})
 	}
