@@ -11,7 +11,9 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -219,17 +221,17 @@ func claudeSignInNoticeText(names []string, also bool) string {
 // claudeAccountDisplayName is the user's note for the account, else its file
 // name without the email. The result is safe inside the token-mode error text.
 func claudeAccountDisplayName(auth *Auth) string {
-	note := strings.TrimSpace(auth.Attributes["note"])
+	note := authAttribute(auth, "note")
 	if note == "" {
-		note, _ = auth.Metadata["note"].(string)
+		note = authMetadataString(auth, "note")
 	}
 	if name := sanitizeClaudeAccountName(note); name != "" {
 		return name
 	}
 	file := strings.ReplaceAll(auth.FileName, `\`, "/")
 	file = strings.TrimSuffix(filepath.Base(file), ".json")
-	if email, _ := auth.Metadata["email"].(string); strings.TrimSpace(email) != "" {
-		file = strings.ReplaceAll(file, strings.TrimSpace(email), "")
+	if email := authMetadataString(auth, "email"); email != "" {
+		file = strings.ReplaceAll(file, email, "")
 	}
 	if name := sanitizeClaudeAccountName(strings.Trim(file, "-_. ")); name != "" {
 		return name
@@ -237,22 +239,41 @@ func claudeAccountDisplayName(auth *Auth) string {
 	return "unnamed"
 }
 
+var (
+	// An absolute or home path after any delimiter, more than one slash, a slash
+	// in the value of name=value, or a relative path to a file. A single slash
+	// between two plain words (work/home) is an ordinary name.
+	claudeNamePathPattern = regexp.MustCompile(`(?:^|[^\p{L}\p{M}\p{N}])/|/.*/|[=:].*/|/.*\.[A-Za-z]{2,5}$`)
+	// Anthropic and OpenAI style keys and JWTs, also when shortened. "sk-" counts
+	// only at the start of a part, so that desk-1 and task-force stay.
+	claudeNameTokenPattern = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:(?i:sk-)|eyJ[A-Za-z0-9_-]{8})|sk-ant-[a-z]+[0-9]{2}`)
+)
+
+// claudeNameWordIsPrivate reports whether a word of a label carries an email
+// address, a path or an API token anywhere in it.
+func claudeNameWordIsPrivate(word string) bool {
+	return strings.ContainsAny(word, `@＠\`) ||
+		claudeNamePathPattern.MatchString(word) ||
+		claudeNameTokenPattern.MatchString(word) ||
+		util.RedactCredentialSecrets(word) != word
+}
+
 // sanitizeClaudeAccountName keeps a free-text label harmless inside an error
-// message: whole words that look like an email address, a path or an API token
-// are dropped, as are control characters, quotes, brackets and parentheses.
+// message: whole words with an email address, a path or an API token are
+// dropped, as are control characters, quotes, brackets and parentheses.
 func sanitizeClaudeAccountName(raw string) string {
 	words := strings.FieldsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
 	kept := make([]string, 0, len(words))
-	for _, word := range words {
-		word = strings.Map(func(r rune) rune {
+	for _, raw := range words {
+		word := strings.Map(func(r rune) rune {
 			if !unicode.IsPrint(r) || strings.ContainsRune("\"'`´<>＂＇＜＞", r) ||
 				unicode.In(r, unicode.Ps, unicode.Pe, unicode.Pi, unicode.Pf) {
 				return -1
 			}
 			return r
-		}, word)
-		if word == "" || strings.ContainsAny(word, `@＠\`) || strings.HasPrefix(word, "/") ||
-			strings.HasPrefix(word, "~/") || strings.HasPrefix(strings.ToLower(word), "sk-") {
+		}, raw)
+		// Removing characters can join the halves of a token or hide where a path starts.
+		if word == "" || claudeNameWordIsPrivate(raw) || claudeNameWordIsPrivate(word) {
 			continue
 		}
 		kept = append(kept, word)

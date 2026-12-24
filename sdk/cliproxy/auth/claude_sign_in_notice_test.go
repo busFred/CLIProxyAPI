@@ -3,8 +3,11 @@ package auth
 import (
 	"context"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,6 +134,95 @@ func TestClaudeAccountDisplayName(t *testing.T) {
 			auth := &Auth{FileName: tt.file, Metadata: map[string]any{"note": tt.note, "email": tt.email}}
 			if got := claudeAccountDisplayName(auth); got != tt.want {
 				t.Fatalf("name = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeClaudeAccountNameDropsPrivateWords(t *testing.T) {
+	for _, word := range []string{
+		"sk-ant-example", "key=sk-ant-example", "sk-proj-x", "a:sk-1", "(sk-ant-x)", `s"k-ant-oat01-abc`, "s\u200bk-ant-x",
+		"keysk-ant-oat01-abcdef", "KEY=SK-ANT-X", "token=ya29.a0Af_x", "x=1//0gAbc", "x?plt=abc", "jwt=eyJhbGciOiJIUzI1NiJ9.e30.x",
+		"/home/example/account.json", "file=/home/example/account.json", "file:/home", "(/home", "x(/home", "~/auths", "a=~/auths",
+		"./x", "../x", "C:/Users", `C:\Users`, "home/example/x", "auths/ht.json", "dir=auths/ht", "file:///x", "https://example.com",
+		"ht@example.com", "mail=ht@example.com",
+	} {
+		if got := sanitizeClaudeAccountName("work " + word + " two"); got != "work two" {
+			t.Errorf("%q: name = %q, want it dropped", word, got)
+		}
+	}
+	for _, name := range []string{
+		"work/home", "ht-social", "work/home-2", "1/2", "Tài/khoản", "desk-1", "task-force", "disk-ant-farm", "ask-me", "Risk-Sky",
+		"key=1", "eyJay", "v1.2", "ht.experiment", "pb_72", "R&D", "a=b",
+	} {
+		if got := sanitizeClaudeAccountName(name); got != name {
+			t.Errorf("name = %q, want %q unchanged", got, name)
+		}
+	}
+}
+
+// Failing requests read the accounts while others change them. A second read
+// lock on the manager under the first one would deadlock behind a waiting writer.
+func TestSignInNoticeWhileAccountsChange(t *testing.T) {
+	for _, disableCooling := range []bool{false, true} {
+		t.Run("disable-cooling="+strconv.FormatBool(disableCooling), func(t *testing.T) {
+			manager, model := newClaudeAccountsManager(t, disableCooling, fiveHourSoon, fiveHourLater)
+			addSignedOutClaude(t, manager, "signed-out", model)
+			addSignedOutClaude(t, manager, "signed-out-comes-and-goes", model)
+
+			stop := make(chan struct{})
+			var writers, readers sync.WaitGroup
+			var noticed atomic.Int64
+			write := func(change func(i int)) {
+				writers.Go(func() {
+					for i := 0; ; i++ {
+						select {
+						case <-stop:
+							return
+						default:
+							change(i)
+						}
+					}
+				})
+			}
+			for _, id := range []string{"signed-out", "accounts-0-" + t.Name()} {
+				write(func(i int) {
+					if auth, ok := manager.GetByID(id); ok {
+						auth.Metadata = map[string]any{"access_token": auth.Metadata["access_token"], "refresh_token": auth.Metadata["refresh_token"], "expired": auth.Metadata["expired"], "note": "n" + strconv.Itoa(i)}
+						_, _ = manager.Update(context.Background(), auth)
+					}
+				})
+			}
+			write(func(int) {
+				manager.Remove(context.Background(), "signed-out-comes-and-goes")
+				_, _ = manager.Register(context.Background(), signedOutClaudeAuth("signed-out-comes-and-goes"))
+			})
+			for n := range 4 {
+				readers.Go(func() {
+					for range 30 {
+						err := execClaudeFormat(manager, model, translator.FormatClaude, "", n%2 == 1)
+						if err == nil {
+							t.Error("want an error")
+						}
+						if ClaudeSignInNotice(err) != "" && err.Error() != "" {
+							noticed.Add(1)
+						}
+					}
+				})
+			}
+			done := make(chan struct{})
+			go func() { readers.Wait(); close(stop); writers.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(60 * time.Second):
+				buf := make([]byte, 1<<20)
+				t.Fatalf("deadlock:\n%s", buf[:runtime.Stack(buf, true)])
+			}
+			if noticed.Load() == 0 {
+				t.Fatal("no request carried the notice")
+			}
+			if got := ClaudeSignInNotice(execClaudeFormat(manager, model, translator.FormatClaude, "", false)); !strings.Contains(got, "2 Claude accounts are signed out") {
+				t.Fatalf("notice afterwards = %q", got)
 			}
 		})
 	}
