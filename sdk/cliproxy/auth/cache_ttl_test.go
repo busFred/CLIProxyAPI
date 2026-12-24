@@ -32,7 +32,7 @@ func TestRequestCacheTTL(t *testing.T) {
 
 func TestCacheTTLReachesSchedulerOptions(t *testing.T) {
 	original := map[string]any{"other": "value"}
-	opts := withRequestCacheTTL(executor.Request{Payload: []byte(`{"cache_control":{}}`)}, executor.Options{Metadata: original, OriginalRequest: []byte(`{"cache_control":{"ttl":"1h"}}`)})
+	opts := withRequestSchedulerMetadata(executor.Request{Payload: []byte(`{"cache_control":{}}`)}, executor.Options{Metadata: original, OriginalRequest: []byte(`{"cache_control":{"ttl":"1h"}}`)})
 	got := schedulerOptions(opts)
 	if got.Metadata[executor.CacheTTLMetadataKey] != "1h" {
 		t.Fatalf("metadata: %#v", got.Metadata)

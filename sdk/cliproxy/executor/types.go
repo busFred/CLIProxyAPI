@@ -67,6 +67,10 @@ const (
 	ExecutionSessionMetadataKey = "execution_session_id"
 	// CacheTTLMetadataKey stores the last prompt-cache breakpoint lifetime.
 	CacheTTLMetadataKey = "cache_ttl"
+	// ConversationKeyMetadataKey stores a hex hash of an Anthropic Messages
+	// conversation's first user and first assistant message, without cache_control.
+	// It stays the same as turns are added and across forks of the same history.
+	ConversationKeyMetadataKey = "conversation_key"
 	// DerivedSessionIDMetadataKey stores a stable session identity inferred from request context.
 	// It may be used to derive a provider session identity.
 	DerivedSessionIDMetadataKey = "derived_session_id"
