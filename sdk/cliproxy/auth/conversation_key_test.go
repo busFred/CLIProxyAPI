@@ -176,3 +176,23 @@ func TestSchedulerHintsDoNotAllocateOnLargePayload(t *testing.T) {
 		t.Fatalf("requestSchedulerHints allocated %d bytes per call on a %d byte payload", perOp, len(payload))
 	}
 }
+
+func TestSchedulerHintsReadEscapedNames(t *testing.T) {
+	plainTTL, plainKey := requestSchedulerHints(conversationBody(
+		`{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}`, convAssistant), true)
+	if plainTTL != "1h" || plainKey == "" {
+		t.Fatalf("plain: %q %q", plainTTL, plainKey)
+	}
+	for name, user := range map[string]string{
+		"ttl name":      `{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","\u0074tl":"1h"}}]}`,
+		"ttl value":     `{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1\u0068"}}]}`,
+		"cache_control": `{"role":"user","content":[{"type":"text","text":"hi","\u0063ache\u005fcontrol":{"type":"ephemeral","ttl":"1h"}}]}`,
+	} {
+		if ttl, key := requestSchedulerHints(conversationBody(user, convAssistant), true); ttl != plainTTL || key != plainKey {
+			t.Errorf("%s: %q %q, want %q %q", name, ttl, key, plainTTL, plainKey)
+		}
+	}
+	if key := conversationKeyFor(t, conversationBody(`{"role":"u\u0073er","content":"hi"}`, convAssistant)); key == "" {
+		t.Error("escaped role: no key")
+	}
+}

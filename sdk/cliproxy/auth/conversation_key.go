@@ -6,6 +6,8 @@ import (
 	"hash"
 	"strings"
 	"unsafe"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 // conversationKeyOf hashes the start of a conversation, its first user and
@@ -23,6 +25,10 @@ func conversationKeyOf(firstUser, firstAssistant string) string {
 	hasher.h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:16])
 }
+
+// maxEscapedName bounds the strings rawPlainString decodes: the longest name it
+// is compared with, cache_control, fully written as \uXXXX plus the quotes.
+const maxEscapedName = 13*6 + 2
 
 // conversationHasher writes raw JSON values to h in a compact form without
 // cache_control members. It reads string views of the request body and never
@@ -45,7 +51,7 @@ func (c conversationHasher) value(raw string) {
 		c.write("{")
 		first := true
 		rawObjectMembers(raw, func(key, value string) bool {
-			if key == `"cache_control"` {
+			if rawPlainString(key) == `"cache_control"` {
 				return true
 			}
 			if !first {
@@ -87,6 +93,17 @@ func firstRaw(current, value string) string {
 	return value
 }
 
+// rawPlainString returns a short raw JSON string with its escapes resolved, still
+// quoted, so an escaped spelling of a name ("\u0074tl") compares like the plain
+// one. Anything else, including long strings, is returned unchanged; without a
+// backslash nothing is allocated.
+func rawPlainString(raw string) string {
+	if len(raw) > maxEscapedName || raw == "" || raw[0] != '"' || strings.IndexByte(raw, '\\') < 0 {
+		return raw
+	}
+	return `"` + ojson.Parse(raw).String() + `"`
+}
+
 func isRawObject(raw string) bool {
 	return raw != "" && raw[0] == '{'
 }
@@ -110,7 +127,7 @@ func rawListItems(raw string, fn func(value string)) {
 func rawObjectMember(raw, key string) string {
 	found := ""
 	rawObjectMembers(raw, func(k, value string) bool {
-		if k == key {
+		if rawPlainString(k) == key {
 			found = value
 			return false
 		}

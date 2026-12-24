@@ -27,7 +27,7 @@ func requestSchedulerHints(payload []byte, wantKey bool) (ttl, conversationKey s
 	root := unsafe.String(unsafe.SliceData(payload), len(payload))
 	var tools, system, messages, automatic string
 	rawObjectMembers(root, func(key, value string) bool {
-		switch key {
+		switch rawPlainString(key) {
 		case `"tools"`:
 			tools = firstRaw(tools, value)
 		case `"system"`:
@@ -52,9 +52,9 @@ func requestSchedulerHints(payload []byte, wantKey bool) (ttl, conversationKey s
 	rawListItems(messages, func(message string) {
 		var role, content string
 		rawObjectMembers(message, func(key, value string) bool {
-			switch key {
+			switch rawPlainString(key) {
 			case `"role"`:
-				role = firstRaw(role, value)
+				role = firstRaw(role, rawPlainString(value))
 			case `"content"`:
 				content = firstRaw(content, value)
 			}
@@ -83,8 +83,8 @@ func requestSchedulerHints(payload []byte, wantKey bool) (ttl, conversationKey s
 func cacheBreakpointTTL(cacheControl string) string {
 	value, found := "", false
 	rawObjectMembers(cacheControl, func(key, raw string) bool {
-		if key == `"ttl"` {
-			value, found = raw, true
+		if rawPlainString(key) == `"ttl"` {
+			value, found = rawPlainString(raw), true
 			return false
 		}
 		return true
