@@ -658,6 +658,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		}
 		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		lastErr = m.withEarliestClaudeCooldownReset(ctx, normalized, retryModel, opts, lastErr)
+		lastErr = m.withClaudeSignedOutAccounts(ctx, normalized, retryModel, opts, attemptedAuths, lastErr)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -1044,6 +1045,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		}
 		lastErr = m.withEarliestClaudeCooldownReset(ctx, normalized, retryModel, opts, lastErr)
+		lastErr = m.withClaudeSignedOutAccounts(ctx, normalized, retryModel, opts, attemptedAuths, lastErr)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}

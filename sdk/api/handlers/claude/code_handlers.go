@@ -621,6 +621,7 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.E
 			}
 		}
 	}
+	message = appendClaudeSignInNotice(message, coreauth.ClaudeSignInNotice(errCause))
 	response := claudeErrorResponse{
 		Type: "error",
 		Error: claudeErrorDetail{

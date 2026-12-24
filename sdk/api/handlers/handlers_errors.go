@@ -43,6 +43,11 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	if err == nil || coreauth.IsExplicitSchedulerRejection(err) {
 		return err
 	}
+	if mapped, ok := coreauth.MapClaudeSignInNoticeCause(err, func(cause error) error {
+		return enrichAuthSelectionError(cause, providers, model)
+	}); ok {
+		return mapped
+	}
 
 	type modelCooldownMarker interface {
 		IsModelCooldown() bool

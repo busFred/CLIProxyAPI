@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -277,51 +276,12 @@ func (m *Manager) withEarliestClaudeCooldownReset(ctx context.Context, providers
 // carry on its model cooldown error. Without that error (cooling disabled, or a
 // cooldown that expired before its window reset) it falls back to the recorded
 // unified windows. It returns nil when some eligible credential may be
-// available, for mixed providers or for short backoff. It ignores the
-// per-request tried set and has no selection side effects.
+// available, for mixed providers or for short backoff. Signed-out Claude accounts
+// recover only by signing in, so they do not count.
 func (m *Manager) claudeCooldownHintForModel(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) *claudeRateLimitHint {
-	providerSet := make(map[string]struct{}, len(providers))
-	for _, provider := range providers {
-		if p := canonicalSchedulingProvider(provider); p != "" {
-			providerSet[p] = struct{}{}
-		}
-	}
-	if len(providerSet) == 0 {
-		return nil
-	}
-	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	registryRef := registry.GetGlobalRegistry()
-	modelKey := strings.TrimSpace(model)
-
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	candidates := make([]*Auth, 0, len(m.auths))
-	for _, candidate := range m.auths {
-		if candidate == nil || candidate.Disabled {
-			continue
-		}
-		if pinnedAuthID != "" && candidate.ID != pinnedAuthID {
-			continue
-		}
-		if !eligibility.allows(candidate, model) {
-			continue
-		}
-		providerKey := executorKeyFromAuth(candidate)
-		if providerKey == "" {
-			continue
-		}
-		if _, ok := providerSet[providerKey]; !ok {
-			continue
-		}
-		if _, ok := m.executorLocked(providerKey); !ok {
-			continue
-		}
-		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
-			continue
-		}
-		candidates = append(candidates, candidate)
-	}
+	candidates, _ := m.claudePoolLocked(ctx, providers, model, opts, now)
 	if len(candidates) == 0 {
 		return nil
 	}

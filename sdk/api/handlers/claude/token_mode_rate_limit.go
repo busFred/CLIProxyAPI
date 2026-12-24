@@ -128,3 +128,21 @@ var claudeResetSuffix = regexp.MustCompile(`(?: \((?:reset|retry) after [0-9hms.
 func trimClaudeResetSuffix(message string) string {
 	return claudeResetSuffix.ReplaceAllString(strings.TrimSpace(message), "")
 }
+
+// appendClaudeSignInNotice adds the sentence about signed-out accounts to an
+// error message, before a trailing reset or retry countdown so that the
+// countdown stays last and trimClaudeResetSuffix still finds it.
+func appendClaudeSignInNotice(message, notice string) string {
+	if notice == "" {
+		return message
+	}
+	suffix := claudeResetSuffix.FindString(message)
+	text := strings.TrimSpace(strings.TrimSuffix(message, suffix))
+	if text != "" {
+		if !strings.HasSuffix(text, ".") && !strings.HasSuffix(text, "!") && !strings.HasSuffix(text, "?") {
+			text += "."
+		}
+		text += " "
+	}
+	return text + notice + suffix
+}
