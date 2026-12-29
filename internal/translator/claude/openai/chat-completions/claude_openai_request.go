@@ -659,17 +659,18 @@ func convertOpenAIToolResultContent(content ojson.Result) (string, bool) {
 func defaultClaudeChatMaxTokensForModel(modelName string) int {
 	normalized := strings.ToLower(strings.TrimSpace(modelName))
 	maxTokens := defaultClaudeChatMaxTokens
-	if strings.Contains(normalized, "fable") {
+	conservative := strings.Contains(normalized, "fable") || strings.Contains(normalized, "mythos")
+	if conservative {
 		maxTokens = defaultFableChatMaxTokens
 	}
 	info := registry.LookupModelInfo(modelName, "claude")
 	if info == nil || info.MaxCompletionTokens <= 0 {
 		return maxTokens
 	}
-	// Fable keeps its conservative omitted-field ceiling. Every other registered
+	// Fable and Mythos keep their conservative omitted-field ceiling. Every other registered
 	// model uses its output limit, including when that limit is above the
 	// historical 32000 default.
-	if strings.Contains(normalized, "fable") && info.MaxCompletionTokens >= maxTokens {
+	if conservative && info.MaxCompletionTokens >= maxTokens {
 		return maxTokens
 	}
 	return info.MaxCompletionTokens

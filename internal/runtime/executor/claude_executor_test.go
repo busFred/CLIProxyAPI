@@ -11319,10 +11319,15 @@ func TestClaudeExecutor_PreservedThinkingInjectionSkipsBetweenToolsSonnetThinkin
 	}
 }
 
-func TestClaudeExecutor_PreservedThinkingInjectionSkipsMythosModel(t *testing.T) {
-	seenBody, _ := runClaudeExecutorCapture(t, nil, "", false, "claude-mythos-5-1", preservedThinkingReplayPayload("claude-mythos-5-1"))
-	if ojson.GetBytes(seenBody, "thinking.block_binding").Exists() {
-		t.Fatalf("mythos-5-1 does not run the prefix check and must not gain block_binding: %s", seenBody)
+// Anthropic documents the prefix check, which rejects a changed prefix with a
+// 400 by default, for Mythos 5.1 and 5.2 as well as for Fable:
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+func TestClaudeExecutor_PreservedThinkingInjectionCoversMythosModels(t *testing.T) {
+	for _, model := range []string{"claude-mythos-5-1", "claude-mythos-5-2"} {
+		seenBody, _ := runClaudeExecutorCapture(t, nil, "", false, model, preservedThinkingReplayPayload(model))
+		if got := ojson.GetBytes(seenBody, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
+			t.Fatalf("%s: prefix_mismatch_behavior = %q, want drop_block; body=%s", model, got, seenBody)
+		}
 	}
 }
 

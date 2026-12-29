@@ -1,7 +1,9 @@
 package cliproxy
 
 import (
+	"context"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -64,6 +66,7 @@ type modelRegistrationFence struct {
 	disabled                  bool
 	authKind                  string
 	attributes                map[string]string
+	restrictedModels          []string
 }
 
 func newModelRegistrationFence(a *coreauth.Auth, cfg *config.Config) modelRegistrationFence {
@@ -92,6 +95,7 @@ func newModelRegistrationFence(a *coreauth.Auth, cfg *config.Config) modelRegist
 		disabled:          a.Disabled || a.Status == coreauth.StatusDisabled,
 		authKind:          a.AuthKind(),
 		attributes:        maps.Clone(a.Attributes),
+		restrictedModels:  a.RestrictedModels(),
 	}
 }
 
@@ -167,6 +171,13 @@ func (f modelRegistrationFence) publishIfCurrent(s *Service, authID string, publ
 	}
 	if s == nil || s.coreManager == nil {
 		return publishWithConfig()
+	}
+	if strings.EqualFold(strings.TrimSpace(f.provider), "claude") {
+		// restricted_models lives in the metadata, which the manager's own
+		// comparison does not cover.
+		return s.coreManager.PublishIfRegistrationCurrentContext(context.Background(), authID, f.registrationEpoch, f.prefix, f.provider, f.disabled, f.authKind, f.attributes, func(current *coreauth.Auth) bool {
+			return slices.Equal(current.RestrictedModels(), f.restrictedModels) && publishWithConfig()
+		})
 	}
 	return s.coreManager.PublishIfRegistrationCurrent(authID, f.registrationEpoch, f.prefix, f.provider, f.disabled, f.authKind, f.attributes, publishWithConfig)
 }

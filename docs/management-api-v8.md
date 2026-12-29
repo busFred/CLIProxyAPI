@@ -213,6 +213,20 @@ routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
 the credential. Patching the field with `[]` or `null` clears the override.
 Aliases in `models`, plugin defaults and global rules can still apply.
 
+## Restricted models
+
+Anthropic grants Claude Mythos per account. A Claude credential serves a
+`claude-mythos-*` model from the catalog only when its `restricted_models` list
+names that model ID. Without the field, the credential serves none of them.
+Excluded models still win, and API-key entries with configured `models` keep
+those models.
+
+`PATCH /credentials/fields` accepts the field as an array of non-empty strings,
+for example `{"name":"claude.json","restricted_models":["claude-mythos-5-2"]}`.
+The list replaces the old one, `[]` removes it, and any other value, including
+`null`, returns 400. The change applies without a restart. `GET /credentials`
+returns `restricted_models` for every Claude credential, as `[]` when it is empty.
+
 ## OAuth
 
 The login URL is shared by all providers. Set the required `provider` query

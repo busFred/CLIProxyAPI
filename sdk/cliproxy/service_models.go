@@ -151,7 +151,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			models = registry.GetAntigravityModels()
 		}
 	case "claude":
-		models = registry.GetClaudeModels()
+		// Explicitly configured API-key models below replace this filtered catalog.
+		models = allowedClaudeModels(a, registry.GetClaudeModels())
 		if entry := resolveConfigClaudeKeyForConfig(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
 				models = buildClaudeConfigModels(entry)
@@ -336,6 +337,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		key = strings.ToLower(strings.TrimSpace(a.Provider))
 	}
 	staticModels := s.pluginModelsForProvider(key)
+	if authKind != coreauth.AuthKindAPIKey {
+		staticModels = allowedClaudeModels(a, staticModels)
+	}
 	if provider == "copilot" {
 		// Copilot plugin routes share the account catalog's namespace and OAuth aliases.
 		models = appendDistinctModels(models, s.copilotPublicPluginModels(a, staticModels))
@@ -822,6 +826,22 @@ func buildCodexConfigModels(entry *config.CodexKey) []*ModelInfo {
 		model.SupportConfigurationUpdate = configuredConfigurationUpdates[key]
 	}
 	return models
+}
+
+// allowedClaudeModels drops the restricted models that a Claude credential's
+// restricted_models metadata does not list. It runs before aliases and prefixes,
+// so neither can publish such a model under another name.
+func allowedClaudeModels(a *coreauth.Auth, models []*ModelInfo) []*ModelInfo {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), constant.Claude) {
+		return models
+	}
+	allowed := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model == nil || a.AllowsClaudeModel(model.ID) {
+			allowed = append(allowed, model)
+		}
+	}
+	return allowed
 }
 
 func applyOAuthModelAlias(cfg *config.Config, provider, authKind string, models []*ModelInfo) []*ModelInfo {

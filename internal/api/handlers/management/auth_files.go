@@ -376,8 +376,8 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
-			var fieldBuf [14]ojson.Result
-			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier", "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt", "refresh_token_expires_at")
+			var fieldBuf [15]ojson.Result
+			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier", "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt", "refresh_token_expires_at", coreauth.RestrictedModelsMetadataKey)
 			typeValue := strings.Clone(fields[0].String())
 			emailValue := strings.Clone(fields[1].String())
 			fileData["type"] = typeValue
@@ -455,6 +455,12 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 						fileData["rate_limit_tier"] = strings.Clone(trimmed)
 					}
 				}
+				// Always present for Claude, so a client can tell "none" from a proxy without this field.
+				restricted, errRestricted := coreauth.ParseRestrictedModels(fields[14].Value())
+				if errRestricted != nil {
+					restricted = []string{}
+				}
+				fileData[coreauth.RestrictedModelsMetadataKey] = restricted
 			}
 		}
 
@@ -783,6 +789,14 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			if rateLimitTier != "" {
 				entry["rate_limit_tier"] = rateLimitTier
 			}
+		}
+		// Always present for Claude, so a client can tell "none" from a proxy without this field.
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			restricted := auth.RestrictedModels()
+			if restricted == nil {
+				restricted = []string{}
+			}
+			entry[coreauth.RestrictedModelsMetadataKey] = restricted
 		}
 		nowUTC := time.Now().UTC()
 		if exp, okExp := auth.AccessTokenExpirationTime(); okExp && !exp.IsZero() && exp.Unix() > 0 {

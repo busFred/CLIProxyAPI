@@ -783,6 +783,9 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	if _, _, compat := openAICompatInfoFromAuth(activeAuth); providerKey == "copilot" && !compat {
 		models = s.copilotPublicPluginModels(activeAuth, models)
 	}
+	if activeAuthKind != coreauth.AuthKindAPIKey {
+		models = allowedClaudeModels(activeAuth, models)
+	}
 	var candidates []*ModelInfo
 	if !strings.EqualFold(strings.TrimSpace(activeAuthKind), coreauth.AuthKindAPIKey) {
 		candidates = normalizeModelsForRegistration(models)

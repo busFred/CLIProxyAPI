@@ -403,8 +403,7 @@ func isClaudeHaiku55Model(model string) bool {
 }
 
 // isClaudeFable51OnlyModel reports Fable 5.1 specifically, excluding Mythos
-// 5.1, which shares the fable family checks elsewhere but does not run the
-// preserved-thinking prefix check.
+// 5.1, which shares the fable family checks elsewhere.
 func isClaudeFable51OnlyModel(model string) bool {
 	m := claudeCanonicalModel(model)
 	for _, target := range []string{"fable-5-1", "fable-5.1"} {
@@ -425,7 +424,7 @@ func isClaudeFable51OnlyModel(model string) bool {
 // prefix fails binding validation unless the request opts into dropping them.
 // See https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
 func isClaudePreservedThinkingModel(model string) bool {
-	return isClaudeOpus55Model(model) || isClaudeSonnet55Model(model) || isClaudeOpus56Model(model) || isClaudeSonnet56Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
+	return isClaudeOpus55Model(model) || isClaudeSonnet55Model(model) || isClaudeOpus56Model(model) || isClaudeSonnet56Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model) || isClaudeMythos51Model(model) || isClaudeMythos52Model(model)
 }
 
 // claudeThinkingTypeAcceptsBlockBinding reports whether the body's thinking
@@ -526,14 +525,32 @@ func applyClaudePreservedThinkingBindingDoc(doc *ojson.Doc) bool {
 // Claude Code 2.1.351 added Fable 5.2 and Haiku 5.5; 2.1.354 added Opus 5.6
 // and Sonnet 5.6.
 func claudeModelUsesProgressDisplay(model string) bool {
-	return isClaudeOpus55Model(model) || isClaudeOpus56Model(model) || isClaudeFable51Model(model) || isClaudeFable52Model(model) ||
+	return isClaudeOpus55Model(model) || isClaudeOpus56Model(model) || isClaudeFable51Model(model) || isClaudeFable52Model(model) || isClaudeMythos52Model(model) ||
 		isClaudeSonnet5Model(model) || isClaudeSonnet55Model(model) || isClaudeSonnet56Model(model) || isClaudeHaiku55Model(model)
 }
 
 func isClaudeFable52Model(model string) bool {
+	return claudeModelIsVersion(model, "claude-fable-5-2", "claude-fable-5.2")
+}
+
+// Mythos is the Fable model of the same version, offered to approved accounts.
+// Anthropic documents the same request rules for both, including the
+// preserved-thinking prefix check:
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+func isClaudeMythos51Model(model string) bool {
+	return claudeModelIsVersion(model, "claude-mythos-5-1", "claude-mythos-5.1")
+}
+
+func isClaudeMythos52Model(model string) bool {
+	return claudeModelIsVersion(model, "claude-mythos-5-2", "claude-mythos-5.2")
+}
+
+// claudeModelIsVersion matches the bare ID, dated or named variants and "[1m]",
+// but not a longer version number such as 5-20.
+func claudeModelIsVersion(model string, versions ...string) bool {
 	model = claudeCanonicalModel(model)
-	for _, prefix := range []string{"claude-fable-5-2", "claude-fable-5.2"} {
-		if model == prefix || strings.HasPrefix(model, prefix+"-") || strings.HasPrefix(model, prefix+"[") {
+	for _, version := range versions {
+		if model == version || strings.HasPrefix(model, version+"-") || strings.HasPrefix(model, version+"[") {
 			return true
 		}
 	}
@@ -574,6 +591,8 @@ func claudeModelHasPerTurnEffort(model string) bool {
 		isClaudeOpus56Model(model) ||
 		strings.HasPrefix(claudeCanonicalModel(model), "claude-fable-5-1") ||
 		isClaudeFable52Model(model) ||
+		isClaudeMythos51Model(model) ||
+		isClaudeMythos52Model(model) ||
 		isClaudeSonnet55Model(model) ||
 		isClaudeSonnet56Model(model) ||
 		isClaudeHaiku55Model(model)
@@ -583,14 +602,7 @@ func claudeModelHasPerTurnEffort(model string) bool {
 // Claude Code still withholds timing-2026-09-09 unless CLAUDE_CODE_PER_TURN_TIMING
 // is set, so the beta follows the body or an explicit caller request.
 func claudeModelHasPerTurnTiming(model string) bool {
-	model = claudeCanonicalModel(model)
-	if isClaudeHaiku55Model(model) {
-		return false
-	}
-	return claudeModelHasPerTurnEffort(model) ||
-		strings.HasPrefix(model, "claude-mythos-5-1") ||
-		strings.HasPrefix(model, "claude-mythos-5-2") ||
-		strings.HasPrefix(model, "claude-mythos-5.2")
+	return claudeModelHasPerTurnEffort(model) && !isClaudeHaiku55Model(model)
 }
 
 func claudeIncludePerTurnTiming(body []byte, requested map[string]bool) bool {

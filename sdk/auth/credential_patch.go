@@ -105,7 +105,7 @@ func ParseCredentialFieldPatch(fields map[string]json.RawMessage) (*CredentialFi
 				}
 			}
 			switch root {
-			case "weight", "request_retry", "excluded_models", "model_aliases", coreauth.AttributeAuthKind:
+			case "weight", "request_retry", "excluded_models", "model_aliases", coreauth.RestrictedModelsMetadataKey, coreauth.AttributeAuthKind:
 				return nil, fmt.Errorf("%s does not support nested fields", root)
 			}
 		}
@@ -155,6 +155,20 @@ func ParseCredentialFieldPatch(fields map[string]json.RawMessage) (*CredentialFi
 		case "model_aliases":
 			if _, errAliases := DecodeOAuthModelAliases(value); errAliases != nil {
 				return nil, errAliases
+			}
+		case coreauth.RestrictedModelsMetadataKey:
+			models, errModels := coreauth.ParseRestrictedModels(value)
+			if errModels != nil {
+				return nil, errModels
+			}
+			// Keep the shape a reloaded file has; an empty list removes the key.
+			value = nil
+			if len(models) > 0 {
+				list := make([]any, len(models))
+				for i, model := range models {
+					list[i] = model
+				}
+				value = list
 			}
 		case coreauth.AttributeAuthKind:
 			if value != nil {
@@ -214,7 +228,7 @@ func (p *CredentialFieldPatch) Apply(a *coreauth.Auth) {
 	// Nested objects and arrays must not alias a reusable patch.
 	fields := coreauth.CloneMetadata(p.fields)
 	for path, value := range fields {
-		if (path == "weight" || path == "request_retry" || path == coreauth.AttributeAuthKind) && value == nil {
+		if (path == "weight" || path == "request_retry" || path == coreauth.RestrictedModelsMetadataKey || path == coreauth.AttributeAuthKind) && value == nil {
 			delete(a.Metadata, path)
 			continue
 		}

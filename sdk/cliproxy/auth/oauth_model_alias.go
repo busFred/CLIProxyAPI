@@ -488,8 +488,19 @@ func (m *Manager) applyOAuthModelAliasWithResult(auth *Auth, requestedModel stri
 }
 
 // Resolve maps the requested model using per-credential rules before channel
-// aliases, retaining the request suffix and response rewrite policy.
+// aliases, retaining the request suffix and response rewrite policy. An alias
+// whose target is a restricted model this credential may not serve is ignored:
+// the alias can carry the name of a model the credential does serve, so checking
+// the registered models alone would still send the restricted model upstream.
 func (table *OAuthModelAliasTable) Resolve(auth *Auth, requestedModel string) OAuthModelAliasResult {
+	result := table.resolve(auth, requestedModel)
+	if result.UpstreamModel != "" && !auth.AllowsClaudeModel(result.UpstreamModel) {
+		return OAuthModelAliasResult{}
+	}
+	return result
+}
+
+func (table *OAuthModelAliasTable) resolve(auth *Auth, requestedModel string) OAuthModelAliasResult {
 	channel := modelAliasChannel(auth)
 	if channel == "" {
 		return OAuthModelAliasResult{}

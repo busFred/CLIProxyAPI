@@ -1191,17 +1191,18 @@ func convertOpenAIResponsesRequestToClaude(ctx context.Context, modelName string
 func defaultClaudeResponsesMaxTokensForModel(modelName string) int {
 	normalized := strings.ToLower(strings.TrimSpace(modelName))
 	maxTokens := defaultClaudeResponsesMaxTokens
-	if strings.Contains(normalized, "fable") {
+	conservative := strings.Contains(normalized, "fable") || strings.Contains(normalized, "mythos")
+	if conservative {
 		maxTokens = defaultFableResponsesMaxTokens
 	}
 	info := registry.LookupModelInfo(modelName, "claude")
 	if info == nil || info.MaxCompletionTokens <= 0 {
 		return maxTokens
 	}
-	// Fable keeps its conservative omitted-field ceiling. Every other registered
+	// Fable and Mythos keep their conservative omitted-field ceiling. Every other registered
 	// model uses its output limit, including when that limit is above the
 	// historical 32000 default.
-	if strings.Contains(normalized, "fable") && info.MaxCompletionTokens >= maxTokens {
+	if conservative && info.MaxCompletionTokens >= maxTokens {
 		return maxTokens
 	}
 	return info.MaxCompletionTokens
@@ -1456,7 +1457,7 @@ func claudeModelRejectsAssistantPrefill(modelName string) bool {
 	}
 	normalized = strings.TrimPrefix(normalized, "claude-")
 	tokens := strings.Split(strings.ReplaceAll(normalized, ".", "-"), "-")
-	if tokens[0] == "fable" {
+	if tokens[0] == "fable" || tokens[0] == "mythos" {
 		return true
 	}
 	if len(tokens) < 2 || (tokens[0] != "opus" && tokens[0] != "sonnet" && tokens[0] != "haiku") {
