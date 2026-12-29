@@ -509,3 +509,22 @@ func TestResponsesWebsocketPrebuiltTerminalRetryPolicy(t *testing.T) {
 		t.Fatalf("uncapped retry or missing request ID: %s", frame)
 	}
 }
+
+// A frame without an error object still gets the pool's Retry-After from
+// upstream; the Responses cap applies to every copy of it.
+func TestNormalizeTerminalFrameWithoutErrorObjectCapsPoolRetryAfter(t *testing.T) {
+	errMsg := &interfaces.ErrorMessage{
+		StatusCode: http.StatusTooManyRequests,
+		Error:      coreauth.NewModelCooldownError("gpt-5.6", "codex", 2*time.Hour),
+	}
+	payload := []byte(`{"type":"error","status":429,"body":{"headers":{"retry-after":"9000","X-Body":"keep"}}}`)
+	got, err := normalizeResponsesWebsocketTerminalErrorPayload(payload, errMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"headers.Retry-After": "60", "body.headers.retry-after": "60", "body.headers.X-Body": "keep"} {
+		if value := ojson.GetBytes(got, path).String(); value != want {
+			t.Errorf("%s = %q, want %q; frame=%s", path, value, want, got)
+		}
+	}
+}

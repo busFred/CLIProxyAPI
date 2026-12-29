@@ -215,6 +215,17 @@ func (e *claudeCooldownAdjustedError) SafeResponseHeaders() http.Header {
 	return nil
 }
 
+// carriesClaudeEarliestRecovery reports an error whose reset already is the
+// earliest recovery across the pool's exhausted Claude windows.
+func carriesClaudeEarliestRecovery(err error) bool {
+	var adjusted *claudeCooldownAdjustedError
+	if errors.As(err, &adjusted) && adjusted.IsModelCooldown() {
+		return true
+	}
+	var cooldown *modelCooldownError
+	return errors.As(err, &cooldown) && cooldown != nil && cooldown.claudeHint != nil
+}
+
 // adjustClaudeUnifiedHeaders replaces the upstream unified reset and claim with
 // the cooldown hint's. The hint is the earliest moment any credential is truly
 // available, and the upstream account is one of its candidates, so it already

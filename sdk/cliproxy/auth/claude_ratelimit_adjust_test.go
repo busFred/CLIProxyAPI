@@ -529,3 +529,36 @@ func TestModelCooldownRetryAfterFollowsClaudeHint(t *testing.T) {
 		t.Fatalf("Retry-After without hint = %q, want 1", got)
 	}
 }
+
+// The pool reconciliation added in upstream v8.1.40 only knows proxy cooldowns.
+// It must not shorten a reset that already counts the exhausted Claude windows.
+func TestPoolReconciliationKeepsClaudeEarliestRecovery(t *testing.T) {
+	const model = "claude-opus-5-5"
+	now := time.Now()
+	cooldownEnds := now.Add(2 * time.Minute)
+	windowResets := now.Add(3 * time.Hour).Truncate(time.Second)
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	auth := &Auth{ID: "pool-reconcile-claude", Provider: "claude", Status: StatusActive,
+		ModelStates: map[string]*ModelState{model: {Status: StatusError, Unavailable: true, NextRetryAfter: cooldownEnds,
+			Quota: QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: cooldownEnds}}}}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+
+	cooldown := newModelCooldownError(model, "claude", time.Until(windowResets))
+	cooldown.claudeHint = &claudeRateLimitHint{claim: claudeClaimFiveHour, resetAt: windowResets}
+	adjusted := &claudeCooldownAdjustedError{
+		cause:   &poolCooldownTerminalError{cause: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "limit"}, deadline: cooldownEnds},
+		resetAt: windowResets,
+	}
+	for name, err := range map[string]error{"hint": cooldown, "adjusted": adjusted} {
+		if got := manager.ReconcilePoolCooldownTerminalError(context.Background(), []string{"claude"}, model, cliproxyexecutor.Options{}, "", err); got != err {
+			t.Errorf("%s: reconciliation replaced the Claude recovery with %v", name, got)
+		}
+	}
+	if deadline, ok := PoolCooldownResetDeadline(adjusted); !ok || !deadline.Equal(windowResets) {
+		t.Errorf("PoolCooldownResetDeadline = %v, %t; want %v", deadline, ok, windowResets)
+	}
+}
