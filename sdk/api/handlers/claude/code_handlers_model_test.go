@@ -1,7 +1,9 @@
 package claude
 
 import (
+	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -116,5 +118,54 @@ func TestRewriteClaudeDDModelInBody(t *testing.T) {
 				t.Fatalf("model = %q, want %q; body=%s", model, tt.wantModel, string(got))
 			}
 		})
+	}
+}
+
+// Claude Code adds every model of the discovery answer to its picker, so it gets only
+// the ones it cannot know: those that only some accounts have.
+func TestClaudeModelsAnswersGatewayDiscoveryWithAccountOnlyModels(t *testing.T) {
+	const clientID = "claude-gateway-discovery-test"
+	registryRef := registry.GetGlobalRegistry()
+	register := func(ids ...string) {
+		models := make([]*registry.ModelInfo, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, &registry.ModelInfo{ID: id, Object: "model", OwnedBy: "test"})
+		}
+		registryRef.RegisterClient(clientID, "claude", models)
+	}
+	t.Cleanup(func() { registryRef.UnregisterClient(clientID) })
+	list := func(userAgent string) []string {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models?limit=1000", nil)
+		ctx.Request.Header.Set("User-Agent", userAgent)
+		NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{}).ClaudeModels(ctx)
+		if data := ojson.GetBytes(recorder.Body.Bytes(), "data"); recorder.Code != http.StatusOK || !data.IsArray() {
+			t.Fatalf("status %d, body %s", recorder.Code, recorder.Body.String())
+		}
+		ids := []string{}
+		for _, id := range ojson.GetBytes(recorder.Body.Bytes(), "data.#.id").Array() {
+			ids = append(ids, id.String())
+		}
+		return ids
+	}
+
+	register("claude-opus-5-6", "claude-mythos-5-1", "claude-mythos-5-2", "team/claude-mythos-5-2", "gpt-6.3-astra")
+	if got, want := list("claude-code/2.1.358"), []string{"claude-mythos-5-1", "claude-mythos-5-2"}; !slices.Equal(got, want) {
+		t.Fatalf("discovery = %v, want %v", got, want)
+	}
+	for _, userAgent := range []string{"claude-cli/2.1.358 (external, cli)", "curl/8", ""} {
+		if got := list(userAgent); !slices.Contains(got, "claude-opus-5-6") || !slices.Contains(got, "claude-mythos-5-2") {
+			t.Fatalf("%q does not get the full list: %v", userAgent, got)
+		}
+	}
+
+	// Claude Code keeps the last list when the answer is empty, so without such an account
+	// it gets a model that it has a row for already, whatever models are served.
+	for _, served := range [][]string{{"claude-haiku-5-5", "claude-opus-5-6"}, {"claude-opus-5-6", "claude-haiku-custom"}, {"gpt-6.3-astra"}} {
+		register(served...)
+		if got, want := list("claude-code/2.1.358"), []string{"claude-haiku-5-5"}; !slices.Equal(got, want) {
+			t.Fatalf("discovery with %v = %v, want %v", served, got, want)
+		}
 	}
 }

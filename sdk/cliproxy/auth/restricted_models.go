@@ -75,13 +75,19 @@ func (a *Auth) AllowsClaudeModel(model string) bool {
 	if index := strings.LastIndexByte(model, '/'); index >= 0 {
 		model = model[index+1:]
 	}
-	if len(model) < len(restrictedClaudeModelPrefix) || !strings.EqualFold(model[:len(restrictedClaudeModelPrefix)], restrictedClaudeModelPrefix) {
+	if !IsRestrictedClaudeModel(model) {
 		return true
 	}
 	if index := strings.IndexAny(model, "[("); index > 0 {
 		model = strings.TrimSpace(model[:index])
 	}
 	return containsFold(a.RestrictedModels(), model)
+}
+
+// IsRestrictedClaudeModel reports whether the plain model ID, without a
+// namespace, names a model that only approved accounts may use.
+func IsRestrictedClaudeModel(model string) bool {
+	return len(model) >= len(restrictedClaudeModelPrefix) && strings.EqualFold(model[:len(restrictedClaudeModelPrefix)], restrictedClaudeModelPrefix)
 }
 
 func containsFold(values []string, value string) bool {

@@ -160,9 +160,56 @@ func rewriteClaudeDDModelInBody(rawJSON []byte) []byte {
 // Parameters:
 //   - c: The Gin context for the request.
 func (h *ClaudeCodeAPIHandler) ClaudeModels(c *gin.Context) {
+	models := h.Models()
+	if isGatewayModelDiscovery(c) {
+		models = accountOnlyModels(models)
+	}
 	cfg := h.CurrentConfig()
 	disableCloaking := cfg != nil && cfg.ClaudeCode.DisableCloakingModelList
-	h.WriteModelListResponse(c, h.HandlerType(), claudemodels.BuildResponse(h.Models(), disableCloaking))
+	h.WriteModelListResponse(c, h.HandlerType(), claudemodels.BuildResponse(models, disableCloaking))
+}
+
+// gatewayDiscoveryUserAgentPrefix is how Claude Code names itself when it asks a
+// gateway which models to add to its /model picker. Its other requests are
+// "claude-cli/...". See
+// https://code.claude.com/docs/en/llm-gateway-protocol#model-discovery
+const gatewayDiscoveryUserAgentPrefix = "claude-code/"
+
+// A question about one model goes to the same handler; its answer is picked from the
+// full list, so it is no discovery.
+func isGatewayModelDiscovery(c *gin.Context) bool {
+	return c.Request != nil && c.Param("model") == "" &&
+		strings.HasPrefix(strings.ToLower(c.GetHeader("User-Agent")), gatewayDiscoveryUserAgentPrefix)
+}
+
+// accountOnlyModels keeps the models that Claude Code does not list by itself: those
+// that only some accounts have. With a claude.ai login Anthropic tells it about
+// them; through a gateway it adds every model of the answer below its own rows, so
+// the full list would fill the picker with old versions and cloaked models.
+//
+// Claude Code ignores an empty answer and goes on showing the models of the last
+// one. When no account has such a model any more, the answer is therefore the newest
+// Haiku of the catalog, which the picker folds into the row it already has.
+func accountOnlyModels(models []map[string]any) []map[string]any {
+	kept := make([]map[string]any, 0, 2)
+	for _, model := range models {
+		if id, ok := model["id"].(string); ok && coreauth.IsRestrictedClaudeModel(id) {
+			kept = append(kept, model)
+		}
+	}
+	if len(kept) > 0 {
+		return kept
+	}
+	var known *registry.ModelInfo
+	for _, model := range registry.GetClaudeModels() {
+		if strings.HasPrefix(model.ID, "claude-haiku-") && (known == nil || model.Created > known.Created) {
+			known = model
+		}
+	}
+	if known != nil {
+		kept = append(kept, map[string]any{"id": known.ID, "type": "model", "display_name": known.DisplayName})
+	}
+	return kept
 }
 
 // handleNonStreamingResponse handles non-streaming content generation requests for Claude models.
